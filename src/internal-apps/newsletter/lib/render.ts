@@ -6,6 +6,7 @@ import { UNSUBSCRIBE_URL_TAG } from "@/emails/newsletter/newsletter-shell";
 import type { Block } from "./blocks";
 
 export interface RenderIssueInput {
+  issueId: string;
   subject: string;
   previewText?: string | null;
   eyebrow?: string | null;
@@ -28,6 +29,7 @@ export async function renderIssue(
   input: RenderIssueInput,
 ): Promise<RenderedIssue> {
   const element = NewsletterIssueEmail({
+    issueId: input.issueId,
     subject: input.subject,
     previewText: input.previewText ?? undefined,
     eyebrow: input.eyebrow ?? undefined,

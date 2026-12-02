@@ -24,7 +24,7 @@ export const updateIssueSchema = z.object({
 
 export const issueIdSchema = z.object({ id: z.string().min(1) });
 
-export const renderPreviewSchema = z.object({
+export const renderPreviewSchema = issueIdSchema.extend({
   subject: z.string(),
   previewText: z.string(),
   blocks: blocksSchema,

@@ -43,6 +43,7 @@ export default async function IssueEditorPage({
   // Rendered here so the preview is populated on first paint rather than after
   // a client round trip.
   const { html, htmlBytes } = await renderIssue({
+    issueId: issue.id,
     subject: issue.subject,
     previewText: issue.previewText,
     blocks: issue.blocks,

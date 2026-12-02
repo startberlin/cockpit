@@ -19,7 +19,11 @@ const socialLinks = [
   },
 ] as const;
 
-export function EmailSocialLinks() {
+export function EmailSocialLinks({
+  linkHref,
+}: {
+  linkHref?: (href: string, platform: string) => string;
+} = {}) {
   return (
     <>
       <Text
@@ -38,7 +42,7 @@ export function EmailSocialLinks() {
         {socialLinks.map(({ label, href, icon }) => (
           <Column key={icon} align="center" width="33.33%">
             <Link
-              href={href}
+              href={linkHref ? linkHref(href, icon) : href}
               target="_blank"
               rel="noopener noreferrer"
               style={{

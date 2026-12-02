@@ -149,7 +149,7 @@ export function IssueComposer({
       version: number,
     ) => {
       try {
-        const result = await renderPreviewAction(payload);
+        const result = await renderPreviewAction({ id: issue.id, ...payload });
         if (version !== previewVersion.current) return;
         if (!result?.data) throw new Error(parseError(result));
         setPreview({
