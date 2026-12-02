@@ -58,7 +58,7 @@ it("measures the exact rendered UTF-8 HTML, including Unicode and the 100,000-by
       globalThis.fetch = async () => { requests++; throw new Error("Unexpected network request"); };
       const api = require("./src/internal-apps/newsletter/lib/render.ts");
       const makeText = (text) => ({ id: "text", kind: "text", body: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] } });
-      const input = (blocks) => ({ subject: "Size check", previewText: "Rendered HTML bytes", blocks });
+      const input = (blocks) => ({ issueId: "size-check", subject: "Size check", previewText: "Rendered HTML bytes", blocks });
       const unicode = "Größe für Zürich 😀";
       const unicodeResult = await api.renderIssue(input([makeText(unicode)]));
       assert.match(unicodeResult.html, /Größe für Zürich 😀/);
@@ -87,7 +87,8 @@ it("measures the exact rendered UTF-8 HTML, including Unicode and the 100,000-by
       assert.equal(longImage.htmlBytes - shortImage.htmlBytes, occurrences * (Buffer.byteLength(longUrl, "utf8") - Buffer.byteLength(shortUrl, "utf8")));
       assert.ok(shortImage.htmlBytes < 100000);
       const escaped = await api.renderIssue(input([{ id: "link", kind: "button", label: "Read more", href: "https://example.com/?a=one&b=two" }]));
-      assert.match(escaped.html, /a=one&amp;b=two/);
+      assert.match(escaped.html, /a=one&amp;b=two&amp;utm_source=start_berlin/);
+      assert.match(escaped.text, /utm_campaign=newsletter-size-check/);
       assert.equal(escaped.htmlBytes, new TextEncoder().encode(escaped.html).length);
       assert.match(escaped.html, /RESEND_UNSUBSCRIBE_URL/);
       assert.equal(requests, 0);

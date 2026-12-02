@@ -75,7 +75,7 @@ it("keeps accepted sends recoverable, rejects concurrent dispatch, and preserves
         if (parent.filename.endsWith("/actions/send.ts")) {
           if (request === "../lib/access") return { assertNewsletterAccess: async () => { if (!allowed) throw new Error("Forbidden"); } };
           if (request === "../lib/block-summary") return { isBlockEmpty: () => false };
-          if (request === "../lib/render") return { renderIssue: async () => ({ html: "<p>Body</p>", text: "Body" }), hasUnsubscribeLink: () => true };
+          if (request === "../lib/render") return { renderIssue: async ({ issueId }) => { assert.equal(issueId, initial.id); return { html: "<p>Body</p>", text: "Body" }; }, hasUnsubscribeLink: () => true };
           if (request === "../lib/resend") return {
             isResendConfigured: () => true,
             sendMode: () => "live",
