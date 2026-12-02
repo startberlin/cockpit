@@ -213,6 +213,7 @@ export const sendTestAction = actionClient
     }
 
     const { html, text } = await renderIssue({
+      issueId: issue.id,
       subject: issue.subject,
       previewText: issue.previewText,
       blocks: issue.blocks,
@@ -310,6 +311,7 @@ export const scheduleIssueAction = actionClient
     let topicId: string | null;
     try {
       ({ html, text } = await renderIssue({
+        issueId: issue.id,
         subject: issue.subject,
         previewText: issue.previewText,
         blocks: issue.blocks,
@@ -484,6 +486,7 @@ export const preflightAction = actionClient
     }
 
     const { html } = await renderIssue({
+      issueId: issue.id,
       subject: issue.subject,
       previewText: issue.previewText,
       blocks: issue.blocks,

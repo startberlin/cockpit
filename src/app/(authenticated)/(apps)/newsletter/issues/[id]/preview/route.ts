@@ -20,6 +20,7 @@ export async function GET(
   if (!issue) return new Response("Not found", { status: 404 });
 
   const { html } = await renderIssue({
+    issueId: issue.id,
     subject: issue.subject,
     previewText: issue.previewText,
     blocks: issue.blocks,

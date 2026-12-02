@@ -330,7 +330,7 @@ export async function getAllUsersForAdmin({
   legalMembershipState?: LegalMembershipState[];
   actionItem?: ActionItemType[];
   sortBy?: "name" | "joinDate";
-} = {}): Promise<AdminPaginatedUsers> {
+} = {}): Promise<PaginatedUsers> {
   const offset = (page - 1) * PEOPLE_PAGE_SIZE;
 
   const effectiveStatus = status ?? DEFAULT_PEOPLE_STATUSES;
@@ -348,8 +348,9 @@ export async function getAllUsersForAdmin({
     ? or(...actionItem.map(actionItemPredicate))
     : undefined;
 
-  const baseWhere = and(
+  const whereClause = and(
     searchClause,
+    peopleStatusCondition(effectiveStatus),
     department?.length ? inArray(userTable.department, department) : undefined,
     batchNumber?.length
       ? inArray(userTable.batchNumber, batchNumber)
@@ -360,7 +361,6 @@ export async function getAllUsersForAdmin({
     actionItemClause,
     or(isNull(userTable.email), ne(userTable.email, SYSTEM_USER_EMAIL)),
   );
-  const whereClause = and(baseWhere, peopleStatusCondition(effectiveStatus));
 
   const orderBy =
     sortBy === "joinDate"
@@ -376,7 +376,7 @@ export async function getAllUsersForAdmin({
     inArray(legalMembership.status, [...ACTION_ITEM_LM_STATUSES]),
   );
 
-  const [rows, [{ total }], [{ pausedCount }]] = await Promise.all([
+  const [rows, [{ total }]] = await Promise.all([
     db
       .select({
         id: userTable.id,
@@ -402,11 +402,6 @@ export async function getAllUsersForAdmin({
       .from(userTable)
       .leftJoin(legalMembership, legalMembershipJoin)
       .where(whereClause),
-    db
-      .select({ pausedCount: count() })
-      .from(userTable)
-      .leftJoin(legalMembership, legalMembershipJoin)
-      .where(and(baseWhere, peopleStatusCondition(["paused"]))),
   ]);
 
   return {
@@ -426,13 +421,8 @@ export async function getAllUsersForAdmin({
     })),
     pageCount: Math.ceil(total / PEOPLE_PAGE_SIZE),
     total,
-    pausedCount,
     offset,
   };
-}
-
-export interface AdminPaginatedUsers extends PaginatedUsers {
-  pausedCount: number;
 }
 
 export interface UserDetails {
