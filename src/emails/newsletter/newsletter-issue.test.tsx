@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { render } from "react-email";
+import type { Block } from "@/internal-apps/newsletter/lib/blocks";
 
 // `src/env.ts` validates on import, and the template pulls in COCKPIT_URL, so
 // the environment has to be stubbed before the dynamic import below.
@@ -25,6 +26,7 @@ async function renderSampleIssue() {
 
   return render(
     NewsletterIssueEmail({
+      issueId: "issue-01",
       subject: SAMPLE_SUBJECT,
       previewText: SAMPLE_PREVIEW_TEXT,
       eyebrow: "Issue 01",
@@ -52,6 +54,132 @@ describe("newsletter issue email", () => {
     // path guards on the same string via `hasUnsubscribeLink`.
     const html = await renderSampleIssue();
     assert.match(html, /href="\{\{\{RESEND_UNSUBSCRIBE_URL\}\}\}"/);
+  });
+
+  it("uses the issue campaign on every editorial and social web link", async () => {
+    const { NewsletterIssueEmail } = await import("./newsletter-issue");
+    const { sampleBlocks } = await import(
+      "@/internal-apps/newsletter/lib/sample-issue"
+    );
+    const authorLink =
+      "https://example.com/news?term=early%20stage&UTM_Source=partner#story";
+    const signedLink = "https://example.com/document?X-Amz-Signature=abc";
+    const alreadyTagged =
+      "https://example.com/custom?utm_source=partner&utm_medium=email&utm_campaign=custom&utm_content=hero";
+    const mailLink = "mailto:hello@example.com";
+    const phoneLink = "tel:+4930123456";
+    const blocks: Block[] = [
+      ...sampleBlocks(ASSET_BASE),
+      {
+        id: "image-block",
+        kind: "image",
+        caption: "",
+        href: "https://example.com/gallery",
+        image: { url: "https://example.com/photo.png", alt: "Gallery" },
+      },
+      {
+        id: "nested-links",
+        kind: "text",
+        body: {
+          type: "doc",
+          content: [
+            {
+              type: "blockquote",
+              content: [
+                ...[
+                  authorLink,
+                  signedLink,
+                  alreadyTagged,
+                  mailLink,
+                  phoneLink,
+                ].map((href) => ({
+                  type: "paragraph",
+                  content: [
+                    {
+                      type: "text",
+                      text: "Details",
+                      marks: [{ type: "link", attrs: { href } }],
+                    },
+                  ],
+                })),
+                {
+                  type: "image",
+                  attrs: {
+                    src: "https://example.com/inline.png",
+                    href: "https://example.com/inline",
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    const savedBlocks = structuredClone(blocks);
+    const html = await render(
+      NewsletterIssueEmail({
+        issueId: "issue-42",
+        subject: "Revised subject",
+        blocks,
+      }),
+    );
+    const hrefs = Array.from(
+      html.matchAll(/<a\b[^>]*\shref="([^"]+)"/g),
+      ([, href]) => href.replaceAll("&amp;", "&"),
+    );
+
+    const preservedLinks = [
+      signedLink,
+      alreadyTagged,
+      mailLink,
+      phoneLink,
+      "{{{RESEND_UNSUBSCRIBE_URL}}}",
+    ];
+    for (const href of preservedLinks) assert.ok(hrefs.includes(href));
+    assert.ok(
+      hrefs.includes(
+        "https://example.com/news?term=early%20stage&UTM_Source=partner&utm_medium=email&utm_campaign=newsletter-issue-42&utm_content=text#story",
+      ),
+    );
+
+    const placements = new Set(
+      hrefs
+        .filter((href) => !preservedLinks.includes(href))
+        .map((href) => {
+          const { searchParams } = new URL(href);
+          assert.equal(searchParams.get("utm_campaign"), "newsletter-issue-42");
+          assert.equal(searchParams.get("utm_medium"), "email");
+          assert.equal(
+            searchParams.get("utm_source") ?? searchParams.get("UTM_Source"),
+            href.startsWith("https://example.com/news?")
+              ? "partner"
+              : "start_berlin",
+          );
+          return searchParams.get("utm_content");
+        }),
+    );
+    assert.deepEqual(
+      placements,
+      new Set([
+        "link_list",
+        "startup_spotlight",
+        "event_recap",
+        "interview",
+        "alumni_story",
+        "job_highlight",
+        "button",
+        "image",
+        "text",
+        "footer_instagram",
+        "footer_linkedin",
+        "footer_tiktok",
+      ]),
+    );
+    assert.match(html, /href="https:\/\/example\.com\/inline\?utm_source=/);
+    for (const image of html.matchAll(/<img\b[^>]*>/g)) {
+      assert.doesNotMatch(image[0], /utm_/);
+    }
+    assert.deepEqual(blocks, savedBlocks);
   });
 
   it("renders every block type in the sample issue", async () => {
@@ -115,6 +243,7 @@ describe("newsletter issue email", () => {
 
     const text = await render(
       NewsletterIssueEmail({
+        issueId: "plain-text",
         subject: "s",
         blocks: sampleBlocks(ASSET_BASE),
       }),
@@ -130,7 +259,7 @@ describe("newsletter issue email", () => {
     // a preview immediately, so this is the very first thing it does.
     const { NewsletterIssueEmail } = await import("./newsletter-issue");
     const html = await render(
-      NewsletterIssueEmail({ subject: "", blocks: [] }),
+      NewsletterIssueEmail({ issueId: "new-issue", subject: "", blocks: [] }),
     );
     assert.ok(html.includes("START Berlin e.V."));
   });

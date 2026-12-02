@@ -168,6 +168,7 @@ export const renderPreviewAction = actionClient
     await assertNewsletterAccess();
 
     const { html, htmlBytes } = await renderIssue({
+      issueId: parsedInput.id,
       subject: parsedInput.subject,
       previewText: parsedInput.previewText,
       blocks: parsedInput.blocks,

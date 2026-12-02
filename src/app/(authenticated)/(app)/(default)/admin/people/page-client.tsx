@@ -4,7 +4,6 @@ import {
   CheckIcon,
   ChevronDownIcon,
   DownloadIcon,
-  PauseIcon,
   PlusIcon,
   SearchIcon,
   XIcon,
@@ -25,7 +24,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import type { AdminPaginatedUsers } from "@/db/people";
+import type { PaginatedUsers } from "@/db/people";
 import type { Department, LegalMembershipState } from "@/db/schema/auth";
 import {
   ACTION_ITEM_INFO,
@@ -210,7 +209,7 @@ function UsersTableSection({
   usersPromise,
   initialSearch,
 }: {
-  usersPromise: Promise<AdminPaginatedUsers>;
+  usersPromise: Promise<PaginatedUsers>;
   initialSearch: string;
 }) {
   const { users, total, pageCount } = React.use(usersPromise);
@@ -227,34 +226,10 @@ function UsersTableSection({
   );
 }
 
-function PausedQuickFilter({
-  usersPromise,
-  selected,
-  onClick,
-}: {
-  usersPromise: Promise<AdminPaginatedUsers>;
-  selected: boolean;
-  onClick: () => void;
-}) {
-  const { pausedCount } = React.use(usersPromise);
-  return (
-    <Button
-      type="button"
-      variant="outline"
-      aria-pressed={selected}
-      className="shrink-0 aria-pressed:border-amber-400 aria-pressed:bg-amber-50 aria-pressed:text-amber-900 dark:aria-pressed:bg-amber-950 dark:aria-pressed:text-amber-200"
-      onClick={onClick}
-    >
-      <PauseIcon aria-hidden="true" />
-      Paused ({pausedCount})
-    </Button>
-  );
-}
-
 // ─── Main page client ─────────────────────────────────────────────────────────
 
 interface AdminDirectoryPageClientProps {
-  usersPromise: Promise<AdminPaginatedUsers>;
+  usersPromise: Promise<PaginatedUsers>;
   batches: { number: number }[];
   initialSearch: string;
   canViewInactive: boolean;
@@ -314,7 +289,6 @@ export default function AdminDirectoryPageClient({
   const activeDept = (department ?? []) as Department[];
   const activeBatch = batchNumber ?? [];
   const activeStatus = status ?? [];
-  const pausedOnly = activeStatus.length === 1 && activeStatus[0] === "paused";
   const activeLegalMembership = legalMembership ?? [];
   const activeActionItem = (actionItem ?? []) as ActionItemType[];
 
@@ -420,19 +394,6 @@ export default function AdminDirectoryPageClient({
           selected={activeStatus}
           onChange={handleStatusChange}
         />
-        <React.Suspense
-          fallback={
-            <Button variant="outline" disabled>
-              Paused
-            </Button>
-          }
-        >
-          <PausedQuickFilter
-            usersPromise={usersPromise}
-            selected={pausedOnly}
-            onClick={() => handleStatusChange(pausedOnly ? [] : ["paused"])}
-          />
-        </React.Suspense>
         <FilterMenu
           label="Membership"
           options={LEGAL_MEMBERSHIP_OPTIONS}

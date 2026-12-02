@@ -16,6 +16,7 @@ import {
 } from "react-email";
 import { COCKPIT_URL } from "@/emails/components/cockpit-url";
 import { EmailSocialLinks } from "@/emails/components/email-social-links";
+import { withNewsletterUtm } from "./newsletter-links";
 import { brand, CONTAINER_WIDTH, FONT_STACK, GUTTER } from "./newsletter-theme";
 
 /**
@@ -31,6 +32,7 @@ import { brand, CONTAINER_WIDTH, FONT_STACK, GUTTER } from "./newsletter-theme";
 export const UNSUBSCRIBE_URL_TAG = "{{{RESEND_UNSUBSCRIBE_URL}}}";
 
 interface NewsletterShellProps {
+  campaign: string;
   title: string;
   /** Inbox preview line. Falls back to the subject when the author leaves it blank. */
   preview: string;
@@ -40,6 +42,7 @@ interface NewsletterShellProps {
 }
 
 export function NewsletterShell({
+  campaign,
   title,
   preview,
   eyebrow,
@@ -140,7 +143,11 @@ export function NewsletterShell({
                   backgroundColor: brand.navy,
                 }}
               >
-                <EmailSocialLinks />
+                <EmailSocialLinks
+                  linkHref={(href, platform) =>
+                    withNewsletterUtm(href, campaign, `footer_${platform}`)
+                  }
+                />
                 <Row>
                   <Column
                     style={{
