@@ -12,6 +12,10 @@ export const syncNewsletterAudienceCron = inngest.createFunction(
     concurrency: { limit: 1 },
   },
   async ({ step }) => {
+    // Ignore any already scheduled invocation from non-production.
+    if (process.env.VERCEL_ENV !== "production") {
+      return { skipped: "Audience sync is manual outside production" };
+    }
     if (!isResendConfigured()) return { skipped: "Resend is not configured" };
     return step.run("sync-audience", syncAudience);
   },
