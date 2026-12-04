@@ -171,7 +171,7 @@ share the composer's pending-upload guard.
 - No approval workflow. The lifecycle is `draft → scheduled → sent`.
 - No public archive or signup page. Unsubscribe and topic preferences are
   handled by Resend's own preference centre, which the footer links to.
-- No webhooks. The app reads Resend on demand and refreshes the local audience snapshot daily in production only.
+- No webhooks. The app reads Resend on demand and refreshes the local audience snapshot every two weeks in production only.
 
 ## Verification and production preparation
 
@@ -188,8 +188,10 @@ through provider status reconciliation.
 The existing Cockpit pipeline already applies repository migrations before it
 assigns the staging domain or promotes the production deployment. Inngest syncs
 contacts, global unsubscribe status, segment membership, and topic preferences
-from Resend daily at 05:00 Europe/Berlin in production when a Resend API key
-is configured. Staging and local environments do not register this cron.
+from Resend every other Monday at 05:00 Europe/Berlin in production when a
+Resend API key is configured (cadence anchored to December 7, 2026). The
+weekly cron exits without contacting Resend in off weeks. Staging and local
+environments do not register this cron.
 "Sync from Resend" remains available on demand in all environments. A failed provider read keeps
 the previous snapshot. Before scheduling or sending a live broadcast, Cockpit
 checks the selected segment and topic against Resend for an eligible recipient.
