@@ -34,7 +34,9 @@ import { syncUserSystemGroupsWorkflow } from "./sync-user-system-groups";
 export const inngestFunctions = [
   jobboardMaintenance,
   jobboardSubmissionEmails,
-  syncNewsletterAudienceCron,
+  ...(process.env.VERCEL_ENV === "production"
+    ? [syncNewsletterAudienceCron]
+    : []),
   provisionReferralLinks,
   applicationResumeReminderWorkflow,
   dataConfirmationReminderCron,
