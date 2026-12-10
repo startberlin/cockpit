@@ -7,6 +7,7 @@ interface MembershipApplicationReadyEmailProps {
   applicationUrl: string;
   isReminder?: boolean;
   needsProfile?: boolean;
+  receivingReason?: string;
 }
 
 export const MembershipApplicationReadyEmail = ({
@@ -14,6 +15,7 @@ export const MembershipApplicationReadyEmail = ({
   applicationUrl,
   isReminder,
   needsProfile = false,
+  receivingReason = "You're receiving this because the board invited you to apply for START Berlin membership.",
 }: MembershipApplicationReadyEmailProps) => (
   <EmailShell
     preview={
@@ -23,6 +25,7 @@ export const MembershipApplicationReadyEmail = ({
     }
     eyebrow="Membership application"
     campaign="membership-application-ready"
+    receivingReason={receivingReason}
     isReminder={isReminder}
   >
     <Heading className="mt-0 mb-[24px] p-0 font-bold text-[24px] text-[#1C1917]">
@@ -60,7 +63,7 @@ export const MembershipApplicationReadyEmail = ({
 );
 
 MembershipApplicationReadyEmail.PreviewProps = {
-  firstName: "Sönke",
+  firstName: "Alex",
   applicationUrl: "https://cockpit.start-berlin.com/membership",
   isReminder: true,
 } as MembershipApplicationReadyEmailProps;

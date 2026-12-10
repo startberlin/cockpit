@@ -98,6 +98,8 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
                 : "Reminder: confirm your START Berlin membership",
             react: MembershipApplicationReadyEmail({
               firstName: u.firstName ?? "",
+              receivingReason:
+                "You're receiving this because your membership details are due for confirmation in START Cockpit.",
               applicationUrl: `${env.NEXT_PUBLIC_COCKPIT_URL}/membership`,
               isReminder: index > 0,
             }),

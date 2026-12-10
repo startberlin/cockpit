@@ -485,6 +485,24 @@ test("admission and effective departure share the current tenure", {
         })
         .where(eq(legalMembership.id, id));
       session.user = subject;
+      const pendingConfirmation = {
+        event: {
+          name: events.reconfirmationPending.name,
+          data: { legalMembershipId: id, userId: subject.id },
+        },
+        runId: "recover-reconfirmation",
+        step: {
+          ...step,
+          waitForEvent: async () => ({ data: { legalMembershipId: id } }),
+        },
+      };
+      await reconfirmationReminder(pendingConfirmation);
+      const notice = messages.at(-1);
+      assert.match(
+        notice?.html ?? "",
+        /membership details are due for confirmation in START Cockpit/,
+      );
+      assert.doesNotMatch(notice?.html ?? "", /the board invited you to apply/);
       onSubmitEvent = async () => {
         throw new Error("Uncertain reconfirmation dispatch");
       };
@@ -498,17 +516,7 @@ test("admission and effective departure share the current tenure", {
         onSubmitEvent = undefined;
       }
       const before = messages.length;
-      await reconfirmationReminder({
-        event: {
-          name: events.reconfirmationPending.name,
-          data: { legalMembershipId: id, userId: subject.id },
-        },
-        runId: "recover-reconfirmation",
-        step: {
-          ...step,
-          waitForEvent: async () => ({ data: { legalMembershipId: id } }),
-        },
-      });
+      await reconfirmationReminder(pendingConfirmation);
       assert.equal(messages.length, before);
       assert.deepEqual(
         deliveredSubmissions.slice(-2),
