@@ -1,11 +1,34 @@
+import type { User } from "@/db/schema/auth";
 import type { LegalMembershipStatus } from "@/db/schema/legal-membership";
+import { isLegalMember } from "@/lib/legal-membership/legal-privileges";
+import { isActiveCockpitStatus, SYSTEM_USER_EMAIL } from "@/lib/user-status";
+
+type ProposalSubject = Pick<User, "email" | "status" | "legalMembershipState">;
+
+export function getProposalSubjectBlockReason(person: ProposalSubject) {
+  if (isLegalMember(person)) {
+    return "This person already has an active legal membership.";
+  }
+  if (!isActiveCockpitStatus(person.status)) {
+    return "This person must be invited back to Cockpit before a membership proposal.";
+  }
+  const email = person.email?.trim().toLowerCase();
+  if (!email || email === SYSTEM_USER_EMAIL) {
+    return "This person needs an individual Cockpit sign-in address.";
+  }
+  return null;
+}
 
 export function getMembershipProposalBlockReason(
+  person: ProposalSubject,
   membership: {
     status: LegalMembershipStatus;
     inngestRunId: string | null;
   } | null,
 ): string | null {
+  const subjectBlockReason = getProposalSubjectBlockReason(person);
+  if (subjectBlockReason) return subjectBlockReason;
+
   switch (membership?.status) {
     case "admission_pending":
       return membership.inngestRunId

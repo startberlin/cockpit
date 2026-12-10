@@ -96,13 +96,8 @@ export default async function UserDetailPage({ params }: PageProps) {
 
   const membership = await getLiveLegalMembership(id);
 
-  const isEligibleForMembershipProposal =
-    user.status === "onboarding" &&
-    user.profileOnboardingComplete &&
-    getMembershipProposalBlockReason(membership) === null;
-
   const canProposeMembership =
-    isEligibleForMembershipProposal &&
+    getMembershipProposalBlockReason(user, membership) === null &&
     (await can("user.membership.propose", { department: user.department }));
 
   const canRemoveMember = user.status !== "cancelled" && canRemoveMemberBase;

@@ -37,11 +37,7 @@ export default async function ProposeMembershipPage({ params }: PageProps) {
 
   const membership = await getLiveLegalMembership(id);
 
-  const isEligible =
-    user.profileOnboardingComplete &&
-    getMembershipProposalBlockReason(membership) === null;
-
-  if (!isEligible) {
+  if (getMembershipProposalBlockReason(user, membership)) {
     redirect(`/admin/people/${id}`);
   }
 
@@ -84,13 +80,16 @@ export default async function ProposeMembershipPage({ params }: PageProps) {
             admission.
           </li>
           <li>
-            The member will receive emails guiding them through the application
-            process once the board approves.
+            After two board members vote in favour, {user.firstName} will
+            receive a link to complete any missing profile details and submit
+            their own membership application in Cockpit.
           </li>
-          <li>
-            This starts the official START Berlin e.V. membership process and
-            cannot be reversed without a separate board decision.
-          </li>
+          {user.status === "supporting_alumni" && (
+            <li>
+              {user.firstName} will keep their Supporting Alumni status after
+              admission.
+            </li>
+          )}
         </ul>
       </div>
 

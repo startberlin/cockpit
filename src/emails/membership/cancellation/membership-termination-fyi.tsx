@@ -14,9 +14,11 @@ const BODY_COPY: Record<TerminationContext, (subjectName: string) => string> = {
 };
 
 const BODY_COPY_NO_MEMBERSHIP: Record<
-  Exclude<TerminationContext, "alumni">,
+  TerminationContext,
   (subjectName: string) => string
 > = {
+  alumni: (name) =>
+    `${name} has moved to alumni. Their active Cockpit access has ended.`,
   resigned: (name) =>
     `${name} has been removed from START Berlin. Their account has been closed and their associated data will be removed shortly.`,
   removed_by_board: (name) =>
@@ -40,18 +42,17 @@ export const MembershipTerminationFyiEmail = ({
   receivingReason,
   hadLegalMembership = true,
 }: MembershipTerminationFyiEmailProps) => {
-  const useNoMembershipCopy = !hadLegalMembership && context !== "alumni";
-  const heading = useNoMembershipCopy
-    ? `${subjectName} has been removed from START Berlin`
-    : `Membership terminated for ${subjectName}`;
-  const preview = useNoMembershipCopy
-    ? `FYI: ${subjectName} has been removed from START Berlin`
-    : `FYI: ${subjectName}'s START Berlin membership has ended`;
-  const body = useNoMembershipCopy
-    ? BODY_COPY_NO_MEMBERSHIP[context as Exclude<TerminationContext, "alumni">](
-        subjectName,
-      )
-    : BODY_COPY[context](subjectName);
+  const heading = hadLegalMembership
+    ? `Membership terminated for ${subjectName}`
+    : context === "alumni"
+      ? `${subjectName} has moved to alumni`
+      : `${subjectName} has been removed from START Berlin`;
+  const preview = hadLegalMembership
+    ? `FYI: ${subjectName}'s START Berlin membership has ended`
+    : `FYI: ${heading}`;
+  const body = (hadLegalMembership ? BODY_COPY : BODY_COPY_NO_MEMBERSHIP)[
+    context
+  ](subjectName);
 
   return (
     <EmailShell
@@ -73,11 +74,15 @@ export const MembershipTerminationFyiEmail = ({
       <EmailDetailBlock
         rows={[
           {
-            label: useNoMembershipCopy ? "Person" : "Member",
+            label: hadLegalMembership ? "Member" : "Person",
             value: subjectName,
           },
           {
-            label: useNoMembershipCopy ? "Removed on" : "Terminated on",
+            label: hadLegalMembership
+              ? "Terminated on"
+              : context === "alumni"
+                ? "Transition date"
+                : "Removed on",
             value: terminatedOn,
           },
         ]}

@@ -1,12 +1,13 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, or } from "drizzle-orm";
 import db from "@/db";
 import { getPositionAssignments } from "@/db/authority";
+import { lockMembershipUser } from "@/db/membership";
 import { user } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
+import { membershipApplication } from "@/db/schema/membership-application";
 import BoardResolutionTaskAssignedEmail from "@/emails/board-resolution/board-resolution-task-assigned";
 import MembershipAdmissionCompletedBoardEmail from "@/emails/membership/admission/membership-admission-completed-board";
 import MembershipAdmissionConfirmedEmail from "@/emails/membership/admission/membership-admission-confirmed";
-import MembershipApplicationReadyEmail from "@/emails/membership/admission/membership-application-ready";
 import MembershipApplicationSubmittedEmail from "@/emails/membership/admission/membership-application-submitted";
 import { env } from "@/env";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -25,9 +26,11 @@ import {
 import { renderAdmissionConfirmationTemplate } from "@/lib/legal-documents/templates/admission-confirmation";
 import { renderBoardResolutionTemplate } from "@/lib/legal-documents/templates/board-resolution";
 import { ROLE_DISPLAY } from "@/lib/legal-documents/templates/brand";
+import { getProposalSubjectBlockReason } from "@/lib/membership-proposal";
 import { track } from "@/lib/posthog-server";
+import { isActiveCockpitStatus } from "@/lib/user-status";
 import { archiveMembershipApplicationPdf } from "./lib/archive-application-pdf";
-import { notifyUntil } from "./lib/step-loops";
+import { notifyAdmissionApplicant } from "./lib/notify-admission-applicant";
 
 export const membershipAdmissionWorkflow = inngest.createFunction(
   {
@@ -40,8 +43,8 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     triggers: [{ event: events.admissionWorkflowStarted }],
     cancelOn: [
       {
-        event: events.cancellationRequested.name,
-        if: "async.data.subjectUserId == event.data.userId",
+        event: events.membershipTenureEnded.name,
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
     ],
   },
@@ -50,23 +53,37 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
 
     // Step 1: Store the Inngest run ID and load the subject user.
     const subject = await step.run("store-inngest-run-id", async () => {
-      await db
-        .update(legalMembership)
-        .set({ inngestRunId: runId, status: "admission_pending" })
-        .where(eq(legalMembership.id, legalMembershipId));
-
       const subjectUser = await db.query.user.findFirst({
-        where: (u, { eq: eqFn }) => eqFn(u.id, subjectUserId),
-        columns: { firstName: true, lastName: true, email: true, status: true },
+        where: eq(user.id, subjectUserId),
+        columns: {
+          firstName: true,
+          lastName: true,
+          email: true,
+          status: true,
+          legalMembershipState: true,
+        },
       });
+      if (!subjectUser || getProposalSubjectBlockReason(subjectUser))
+        return null;
 
-      return {
-        firstName: subjectUser?.firstName ?? "",
-        lastName: subjectUser?.lastName ?? "",
-        email: subjectUser?.email ?? "",
-        status: subjectUser?.status,
-      };
+      const [claimed] = await db
+        .update(legalMembership)
+        .set({ inngestRunId: runId })
+        .where(
+          and(
+            eq(legalMembership.id, legalMembershipId),
+            eq(legalMembership.userId, subjectUserId),
+            eq(legalMembership.status, "admission_pending"),
+            or(
+              isNull(legalMembership.inngestRunId),
+              eq(legalMembership.inngestRunId, runId),
+            ),
+          ),
+        )
+        .returning({ id: legalMembership.id });
+      return claimed ? subjectUser : null;
     });
+    if (!subject) return { outcome: "closed", legalMembershipId };
 
     const subjectName =
       subject.firstName || subject.lastName
@@ -87,13 +104,16 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     // Load the still-pending recipients: board participants who haven't voted.
     const loadPendingRecipients = async () => {
       const lm = await db.query.legalMembership.findFirst({
-        where: (l, { eq: eqFn }) => eqFn(l.id, legalMembershipId),
+        where: and(
+          eq(legalMembership.id, legalMembershipId),
+          eq(legalMembership.status, "admission_pending"),
+        ),
         columns: { boardParticipants: true, boardVotes: true },
       });
       const voted = new Set((lm?.boardVotes ?? []).map((v) => v.voterUserId));
       const pendingIds = (lm?.boardParticipants ?? [])
         .map((p) => p.userId)
-        .filter((id) => !voted.has(id));
+        .filter((id) => id !== subjectUserId && !voted.has(id));
       if (pendingIds.length === 0) return [];
 
       const pendingUsers = await db.query.user.findMany({
@@ -135,19 +155,22 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
       }
     };
 
-    const evaluateVotes = async (): Promise<VoteOutcome> => {
+    const evaluateVotes = async (): Promise<VoteOutcome | "closed"> => {
       const lm = await db.query.legalMembership.findFirst({
         where: (l, { eq: eqFn }) => eqFn(l.id, legalMembershipId),
-        columns: { boardVotes: true },
+        columns: { boardVotes: true, status: true },
       });
-      const votes = lm?.boardVotes ?? [];
+      if (lm?.status !== "admission_pending") return "closed";
+      const votes = (lm.boardVotes ?? []).filter(
+        (v) => v.voterUserId !== subjectUserId,
+      );
       return computeVoteOutcome(votes.map((v) => v.value));
     };
 
     // Evaluate first, then send the initial "Action required" notice only while
     // the vote is still open — so we never email participants about a resolution
     // that is already decided. Sent exactly once for the whole tenure.
-    let resolution: VoteOutcome = await step.run(
+    let resolution: VoteOutcome | "closed" = await step.run(
       "evaluate-votes-initial",
       evaluateVotes,
     );
@@ -189,12 +212,20 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
       iteration += 1;
     }
 
+    if (resolution === "closed")
+      return { outcome: "closed", legalMembershipId };
+
     if (resolution === "pending") {
       await step.run("vote-timeout-to-manual-followup", async () => {
         await db
           .update(legalMembership)
           .set({ status: "manual_followup" })
-          .where(eq(legalMembership.id, legalMembershipId));
+          .where(
+            and(
+              eq(legalMembership.id, legalMembershipId),
+              eq(legalMembership.status, "admission_pending"),
+            ),
+          );
       });
       return { outcome: "timeout", legalMembershipId };
     }
@@ -209,7 +240,12 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
         await db
           .update(legalMembership)
           .set({ status: "manual_followup" })
-          .where(eq(legalMembership.id, legalMembershipId));
+          .where(
+            and(
+              eq(legalMembership.id, legalMembershipId),
+              eq(legalMembership.status, "admission_pending"),
+            ),
+          );
       });
       return { outcome: "unresolved", legalMembershipId };
     }
@@ -218,59 +254,94 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
       await db
         .update(legalMembership)
         .set({ status: "application_pending" })
-        .where(eq(legalMembership.id, legalMembershipId));
+        .where(
+          and(
+            eq(legalMembership.id, legalMembershipId),
+            eq(legalMembership.status, "admission_pending"),
+          ),
+        );
     });
 
-    // Wait for the applicant to submit, sending a reminder every 3 days until
-    // submission or the 90-day budget expires.
-    const applicationEvent = await notifyUntil(step, {
-      id: "application",
-      terminateOn: {
-        eventName: events.applicationSubmitted.name,
-        match: "legalMembershipId",
-      },
-      timeoutDays: 90,
-      remindEveryDays: 3,
-      send: async (index) => {
-        if (!subject.email) return;
-        const isReminder = index > 0;
-        await sendEmail({
-          from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-          to: subject.email,
-          subject: isReminder
-            ? "Reminder: complete your START Berlin membership application"
-            : "Complete your START Berlin membership application",
-          react: MembershipApplicationReadyEmail({
-            firstName: subject.firstName,
-            applicationUrl: `${env.NEXT_PUBLIC_COCKPIT_URL}/membership`,
-            isReminder,
-          }),
-        });
-      },
-    });
-
-    if (applicationEvent === null) {
-      await step.run("application-timeout-to-manual-followup", async () => {
-        await db
-          .update(legalMembership)
-          .set({ status: "manual_followup" })
-          .where(eq(legalMembership.id, legalMembershipId));
+    // Keep the existing step IDs for admissions already waiting for an application.
+    // Recheck the personal submission on every wake in case its event was missed.
+    let days = 0;
+    for (; days < 90; days += 3) {
+      const state = await step.run(`send-application-${days}d`, () =>
+        notifyAdmissionApplicant(legalMembershipId, subjectUserId, days > 0),
+      );
+      if (state === "closed") return { outcome: "closed", legalMembershipId };
+      if (state === "submitted") break;
+      const submitted = await step.waitForEvent(`wait-application-${days}d`, {
+        event: events.applicationSubmitted.name,
+        timeout: "3d",
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       });
-      return { outcome: "application_timeout", legalMembershipId };
+      if (submitted) break;
     }
 
-    await step.run("mark-processing", async () => {
-      await db.transaction(async (tx) => {
-        await tx
+    if (days === 90) {
+      const expired = await step.run(
+        "application-timeout-to-manual-followup",
+        async () => {
+          const [row] = await db
+            .update(legalMembership)
+            .set({ status: "manual_followup" })
+            .where(
+              and(
+                eq(legalMembership.id, legalMembershipId),
+                eq(legalMembership.status, "application_pending"),
+              ),
+            )
+            .returning({ id: legalMembership.id });
+          return Boolean(row);
+        },
+      );
+      if (expired !== false)
+        return { outcome: "application_timeout", legalMembershipId };
+    }
+
+    const processing = await step.run("mark-processing", () =>
+      db.transaction(async (tx) => {
+        const person = await lockMembershipUser(tx, subjectUserId);
+        if (!person || !isActiveCockpitStatus(person.status)) return false;
+        const [accepted] = await tx
           .update(legalMembership)
           .set({ status: "processing" })
-          .where(eq(legalMembership.id, legalMembershipId));
+          .where(
+            and(
+              eq(legalMembership.id, legalMembershipId),
+              eq(legalMembership.userId, subjectUserId),
+              inArray(legalMembership.status, [
+                "application_pending",
+                "processing",
+              ]),
+              exists(
+                tx
+                  .select({ id: membershipApplication.id })
+                  .from(membershipApplication)
+                  .where(
+                    and(
+                      eq(
+                        membershipApplication.legalMembershipId,
+                        legalMembershipId,
+                      ),
+                      eq(membershipApplication.subjectUserId, subjectUserId),
+                      eq(membershipApplication.status, "submitted"),
+                    ),
+                  ),
+              ),
+            ),
+          )
+          .returning({ id: legalMembership.id });
+        if (!accepted) return false;
         await tx
           .update(user)
           .set({ legalMembershipState: "active_member" })
           .where(eq(user.id, subjectUserId));
-      });
-    });
+        return true;
+      }),
+    );
+    if (processing === false) return { outcome: "closed", legalMembershipId };
 
     // Step 9a: Render and archive board resolution PDF.
     // Returns driveFileId — Inngest caches this for downstream steps.
@@ -513,31 +584,49 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
       },
     );
 
-    // Step 10: Activate the legal membership.
-    const activatedAt = await step.run(
-      "activate-legal-membership",
-      async () => {
+    // Step 10: Activate only the submitted tenure, even if an old run resumes
+    // after the person has left.
+    const activatedAt = await step.run("activate-legal-membership", () =>
+      db.transaction(async (tx) => {
+        const person = await lockMembershipUser(tx, subjectUserId);
+        if (!person || !isActiveCockpitStatus(person.status)) return null;
         const now = new Date();
-        await db.transaction(async (tx) => {
-          await tx
-            .update(legalMembership)
-            .set({ status: "active", activatedAt: now })
-            .where(eq(legalMembership.id, legalMembershipId));
-          await tx
-            .update(user)
-            .set({ legalMembershipState: "active_member" })
-            .where(eq(user.id, subjectUserId));
-          await tx
-            .update(user)
-            .set({ status: "member" })
-            .where(
-              and(eq(user.id, subjectUserId), eq(user.status, "onboarding")),
-            );
-        });
-
+        const [activated] = await tx
+          .update(legalMembership)
+          .set({ status: "active", activatedAt: now })
+          .where(
+            and(
+              eq(legalMembership.id, legalMembershipId),
+              eq(legalMembership.status, "processing"),
+            ),
+          )
+          .returning({ id: legalMembership.id });
+        if (!activated) {
+          // A retry can follow a committed activation whose step result was lost.
+          const current = await tx.query.legalMembership.findFirst({
+            where: and(
+              eq(legalMembership.id, legalMembershipId),
+              eq(legalMembership.status, "active"),
+              eq(legalMembership.inngestRunId, runId),
+            ),
+            columns: { activatedAt: true },
+          });
+          return current?.activatedAt?.toISOString() ?? null;
+        }
+        await tx
+          .update(user)
+          .set({ legalMembershipState: "active_member" })
+          .where(eq(user.id, subjectUserId));
+        await tx
+          .update(user)
+          .set({ status: "member" })
+          .where(
+            and(eq(user.id, subjectUserId), eq(user.status, "onboarding")),
+          );
         return now.toISOString();
-      },
+      }),
     );
+    if (!activatedAt) return { outcome: "closed", legalMembershipId };
 
     await step.sendEvent("user-status-changed", {
       name: events.cockpitUserUpdated.name,

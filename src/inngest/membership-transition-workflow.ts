@@ -5,13 +5,15 @@ import {
   getFyiRecipients,
   getPositionAssignments,
 } from "@/db/authority";
-import { session, user } from "@/db/schema/auth";
-import { legalMembership } from "@/db/schema/legal-membership";
+import {
+  executeMembershipDeparture,
+  legacyDepartureTenureId,
+} from "@/db/membership-departure";
+import { isMembershipTransitionOpen } from "@/db/membership-transitions";
+import { user } from "@/db/schema/auth";
 import { membershipTransitionRequest } from "@/db/schema/membership-transition-request";
-import { profileReinvitation } from "@/db/schema/profile-reinvitation";
 import {
   finishWorkspaceDeparture,
-  isOpenTransition,
   lockOpenDeparture,
   suspendDepartingAccount,
 } from "@/db/workspace-offboarding";
@@ -50,12 +52,14 @@ export const membershipTransitionWorkflow = inngest.createFunction(
       },
     ],
   },
-  async ({ event, step }) => {
+  async ({ event, step, runId }) => {
     const { userId, transitionRequestId, type, keepPersonalEmail } = event.data;
 
     // Step 1: Read user data needed for execution.
     const requestData = await step.run("read-request-data", async () => {
-      if (!(await isOpenTransition(db, userId, transitionRequestId)))
+      if (
+        !(await isMembershipTransitionOpen(userId, transitionRequestId, type))
+      )
         return null;
       const userRecord = await db.query.user.findFirst({
         where: (u, { eq: eqFn }) => eqFn(u.id, userId),
@@ -74,12 +78,6 @@ export const membershipTransitionWorkflow = inngest.createFunction(
         throw new Error(`User not found: ${userId}`);
       }
 
-      const lm = await db.query.legalMembership.findFirst({
-        where: (l, { eq: eqFn, and, inArray }) =>
-          and(eqFn(l.userId, userId), inArray(l.status, ["active"])),
-        columns: { id: true },
-      });
-
       return {
         firstName: userRecord.firstName,
         lastName: userRecord.lastName,
@@ -88,10 +86,9 @@ export const membershipTransitionWorkflow = inngest.createFunction(
         mandateId: userRecord.gocardlessMandateId,
         department: userRecord.department,
         status: userRecord.status,
-        legalMembershipId: lm?.id ?? null,
       };
     });
-    if (!requestData) return;
+    if (!requestData) return { outcome: "closed", transitionRequestId };
 
     // Supporting alumni transitioning to alumni do not require board
     // approval, only acknowledgement, with a 7-day auto-execute timer
@@ -109,7 +106,10 @@ export const membershipTransitionWorkflow = inngest.createFunction(
     const sendApprovalEmails = async (
       opts: { isReminder: boolean } = { isReminder: false },
     ) => {
-      if (!(await isOpenTransition(db, userId, transitionRequestId))) return;
+      if (
+        !(await isMembershipTransitionOpen(userId, transitionRequestId, type))
+      )
+        return;
       const positions = await getPositionAssignments();
       const recipients = getApprovalRecipients(
         positions,
@@ -205,12 +205,22 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
       // Step 3a: Timeout. Mark expired and notify via START Berlin email.
       if (decisionEvent === null) {
-        await step.run("mark-request-expired", async () => {
-          await db
+        const changed = await step.run("mark-request-expired", async () => {
+          const [row] = await db
             .update(membershipTransitionRequest)
             .set({ status: "expired" })
-            .where(eq(membershipTransitionRequest.id, transitionRequestId));
+            .where(
+              and(
+                eq(membershipTransitionRequest.id, transitionRequestId),
+                eq(membershipTransitionRequest.status, "pending"),
+              ),
+            )
+            .returning({ id: membershipTransitionRequest.id });
+          return Boolean(row);
         });
+
+        if (changed === false)
+          return { outcome: "closed", transitionRequestId };
 
         if (requestData.startEmail) {
           const startEmail = requestData.startEmail;
@@ -243,16 +253,26 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
       // Step 3b: Rejected. Mark and notify via START Berlin email.
       if (decisionEvent.data.decision === "rejected") {
-        await step.run("mark-request-rejected", async () => {
-          await db
+        const changed = await step.run("mark-request-rejected", async () => {
+          const [row] = await db
             .update(membershipTransitionRequest)
             .set({
               status: "expired",
               decidedAt: new Date(),
               decidedByUserId: decisionEvent.data.decidedByUserId,
             })
-            .where(eq(membershipTransitionRequest.id, transitionRequestId));
+            .where(
+              and(
+                eq(membershipTransitionRequest.id, transitionRequestId),
+                eq(membershipTransitionRequest.status, "pending"),
+              ),
+            )
+            .returning({ id: membershipTransitionRequest.id });
+          return Boolean(row);
         });
+
+        if (changed === false)
+          return { outcome: "closed", transitionRequestId };
 
         if (requestData.startEmail) {
           const startEmail = requestData.startEmail;
@@ -423,52 +443,41 @@ export const membershipTransitionWorkflow = inngest.createFunction(
     );
 
     // Step 5: Atomic alumni transition transaction.
-    await step.run("execute-alumni-transition", async () => {
-      await db.transaction(async (tx) => {
-        await lockOpenDeparture(tx, userId, transitionRequestId);
-        await tx
-          .delete(profileReinvitation)
-          .where(eq(profileReinvitation.userId, userId));
-        if (requestData.legalMembershipId) {
-          await tx
-            .update(legalMembership)
-            .set({ status: "cancelled", endedAt: new Date() })
-            .where(eq(legalMembership.id, requestData.legalMembershipId));
-        }
-
-        await tx
-          .update(user)
-          .set({
-            legalMembershipState: "former_member",
-            status: "alumni",
-            participationPausedAt: null,
-          })
-          .where(eq(user.id, userId));
-
-        await tx.delete(session).where(eq(session.userId, userId));
-
-        await tx
-          .update(membershipTransitionRequest)
-          .set({
-            decidedAt: new Date(),
-            decidedByUserId,
-          })
-          .where(eq(membershipTransitionRequest.id, transitionRequestId));
+    const departure = await step.run("execute-alumni-transition", () =>
+      executeMembershipDeparture({
+        userId,
+        requestId: transitionRequestId,
+        type: "alumni_request",
+        runId,
+        decidedByUserId,
+      }),
+    );
+    if (departure?.applied === false)
+      return { outcome: "closed", transitionRequestId };
+    const legalMembershipId = departure
+      ? departure.legalMembershipId
+      : legacyDepartureTenureId(requestData);
+    const hadLegalMembership = departure
+      ? departure.hadLegalMembership
+      : legalMembershipId !== null;
+    if (legalMembershipId)
+      await step.sendEvent("stop-ended-tenure", {
+        name: events.membershipTenureEnded.name,
+        data: { userId, legalMembershipId },
       });
-    });
 
     // Step 6: Suspend Google account.
-    const departure = {
+    const workspaceDeparture = {
       userId,
       transitionRequestId,
       startEmail: requestData.startEmail,
       status: "alumni" as const,
     };
-    const suspended = departure.startEmail
+    const suspended = workspaceDeparture.startEmail
       ? await step.run("suspend-google-account", () =>
           suspendDepartingAccount(
             db,
-            departure,
+            workspaceDeparture,
             getWorkspaceUser,
             suspendWorkspaceUser,
           ),
@@ -499,7 +508,7 @@ export const membershipTransitionWorkflow = inngest.createFunction(
       const { renderToBuffer } = await import("@react-pdf/renderer");
       const pdfBuffer = await renderToBuffer(
         renderMembershipTransitionTemplate({
-          legalMembershipId: requestData.legalMembershipId ?? "unknown",
+          legalMembershipId: legalMembershipId ?? "unknown",
           firstName: requestData.firstName,
           lastName: requestData.lastName,
           transitionType: "cancelled",
@@ -509,11 +518,11 @@ export const membershipTransitionWorkflow = inngest.createFunction(
         }),
       );
 
-      if (requestData.legalMembershipId) {
+      if (legalMembershipId) {
         await archiveLegalDocument({
-          legalMembershipId: requestData.legalMembershipId,
+          legalMembershipId,
           buffer: Buffer.from(pdfBuffer),
-          fileName: `membership-cancellation-${requestData.legalMembershipId}.pdf`,
+          fileName: `membership-cancellation-${legalMembershipId}.pdf`,
           firstName: requestData.firstName,
           lastName: requestData.lastName,
         });
@@ -527,10 +536,13 @@ export const membershipTransitionWorkflow = inngest.createFunction(
         await sendEmail({
           from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
           to: personalEmail,
-          subject: "Your START Berlin membership has ended",
+          subject: hadLegalMembership
+            ? "Your START Berlin membership has ended"
+            : "Your START Berlin account has been closed",
           react: MembershipCancelledEmail({
             firstName: requestData.firstName,
             keepInTouch: keepPersonalEmail,
+            hadLegalMembership,
             reason: "resigned",
           }),
         });
@@ -585,12 +597,15 @@ export const membershipTransitionWorkflow = inngest.createFunction(
           sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: recipient.email,
-            subject: `FYI: ${subjectName}'s START Berlin membership has ended`,
+            subject: hadLegalMembership
+              ? `FYI: ${subjectName}'s START Berlin membership has ended`
+              : `FYI: ${subjectName} has moved to alumni`,
             react: MembershipTerminationFyiEmail({
               firstName: recipient.firstName,
               subjectName,
               terminatedOn,
               context: "alumni",
+              hadLegalMembership,
               receivingReason: boardMemberIds.has(recipient.userId)
                 ? "You're receiving this because you're a board member of START Berlin."
                 : `You're receiving this because you're the department head of ${subjectDepartmentLabel}.`,
@@ -625,15 +640,17 @@ export const membershipTransitionWorkflow = inngest.createFunction(
       },
     });
 
-    await step.run("write-audit-log-alumni", async () => {
-      await writeAuditLog({
-        category: "membership",
-        eventType: "membership.transition_completed",
-        subject: { id: userId, name: subjectName },
-        metadata: { type: "alumni_request", transitionRequestId },
-        description: "To alumni",
+    if (!departure) {
+      await step.run("write-audit-log-alumni", async () => {
+        await writeAuditLog({
+          category: "membership",
+          eventType: "membership.transition_completed",
+          subject: { id: userId, name: subjectName },
+          metadata: { type: "alumni_request", transitionRequestId },
+          description: "To alumni",
+        });
       });
-    });
+    }
 
     // Step 12: Erase personal data (personal email optionally preserved).
     await step.run("erase-personal-data", async () => {
@@ -672,9 +689,9 @@ export const membershipTransitionWorkflow = inngest.createFunction(
     await step.sleep("wait-7d-before-deletion", "7d");
 
     // Step 14: Hard-delete Google Workspace account.
-    if (departure.startEmail) {
+    if (workspaceDeparture.startEmail) {
       await step.run("hard-delete-google-account", () =>
-        finishWorkspaceDeparture(db, departure, {
+        finishWorkspaceDeparture(db, workspaceDeparture, {
           workspaceId: suspended?.workspaceId,
           lookup: getWorkspaceUser,
           remove: deleteWorkspaceUser,
@@ -684,7 +701,7 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
     // Also finishes runs that already checkpointed the old deletion step.
     await step.run("null-start-email", () =>
-      finishWorkspaceDeparture(db, departure),
+      finishWorkspaceDeparture(db, workspaceDeparture),
     );
 
     return { outcome: "alumni", transitionRequestId };

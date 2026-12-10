@@ -1,7 +1,9 @@
 import { redirect } from "next/navigation";
 import { getCurrentUser } from "@/db/user";
-import { getOnboardingProgress } from "@/schema/onboarding-progress";
-import { ONBOARDING_STEPS } from "./[step]/(steps)";
+import {
+  getOnboardingPath,
+  getOnboardingProgress,
+} from "@/schema/onboarding-progress";
 
 export default async function OnboardingRoot() {
   const user = await getCurrentUser();
@@ -10,15 +12,5 @@ export default async function OnboardingRoot() {
     return redirect("/auth");
   }
 
-  const progress = getOnboardingProgress(user);
-
-  if (progress === "completed") {
-    return redirect("/");
-  }
-
-  if (progress === "event-email") {
-    return redirect(`/onboarding/${ONBOARDING_STEPS.EVENT_EMAIL}`);
-  }
-
-  return redirect(`/onboarding/${ONBOARDING_STEPS.MASTER_DATA}`);
+  redirect(getOnboardingPath(getOnboardingProgress(user)));
 }

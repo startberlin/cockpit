@@ -1,10 +1,28 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import db from "@/db";
+import { getEffectiveDeparture } from "@/db/membership-departure";
 import type { MembershipTransitionRequest } from "@/db/schema/membership-transition-request";
 import { membershipTransitionRequest } from "@/db/schema/membership-transition-request";
 import { newId } from "@/lib/id";
 
 export type { MembershipTransitionRequest };
+
+export async function isMembershipTransitionOpen(
+  userId: string,
+  requestId: string,
+  type: MembershipTransitionRequest["type"],
+) {
+  const request = await db.query.membershipTransitionRequest.findFirst({
+    where: (r, { and, eq }) =>
+      and(eq(r.id, requestId), eq(r.userId, userId), eq(r.type, type)),
+    columns: { status: true },
+  });
+  return (
+    request?.status === "pending" ||
+    (request?.status === "acknowledged" &&
+      !(await getEffectiveDeparture(db, userId, requestId)))
+  );
+}
 
 export async function getActiveMembershipTransitionRequest(
   userId: string,
@@ -72,33 +90,31 @@ export async function retractTransitionRequest(
   id: string,
   userId: string,
 ): Promise<void> {
-  const row = await db.query.membershipTransitionRequest.findFirst({
-    where: (t, { eq: eqFn }) => eqFn(t.id, id),
-    columns: { userId: true, status: true },
+  await db.transaction(async (tx) => {
+    const [request] = await tx
+      .select({
+        status: membershipTransitionRequest.status,
+        reason: membershipTransitionRequest.reason,
+      })
+      .from(membershipTransitionRequest)
+      .where(
+        and(
+          eq(membershipTransitionRequest.id, id),
+          eq(membershipTransitionRequest.userId, userId),
+        ),
+      )
+      .for("update");
+    if (
+      !request ||
+      (request.status !== "pending" && request.status !== "acknowledged") ||
+      request.reason === "removed_by_board" ||
+      (await getEffectiveDeparture(tx, userId, id))
+    ) {
+      throw new Error("This request can no longer be retracted.");
+    }
+    await tx
+      .update(membershipTransitionRequest)
+      .set({ status: "retracted" })
+      .where(eq(membershipTransitionRequest.id, id));
   });
-
-  if (!row) {
-    throw new Error("Transition request not found.");
-  }
-
-  if (row.userId !== userId) {
-    throw new Error("You are not authorized to retract this request.");
-  }
-
-  if (!["pending", "acknowledged"].includes(row.status)) {
-    throw new Error("This request can no longer be retracted.");
-  }
-
-  await db
-    .update(membershipTransitionRequest)
-    .set({ status: "retracted" })
-    .where(
-      and(
-        eq(membershipTransitionRequest.id, id),
-        inArray(membershipTransitionRequest.status, [
-          "pending",
-          "acknowledged",
-        ]),
-      ),
-    );
 }

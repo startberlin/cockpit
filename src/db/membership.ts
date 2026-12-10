@@ -11,6 +11,19 @@ import { nanoid } from "@/lib/id";
 import db from ".";
 import { user } from "./schema/auth";
 
+// Serialize profile proposals, personal submissions and departures in profile-first order.
+export async function lockMembershipUser(
+  tx: Pick<typeof db, "select">,
+  userId: string,
+) {
+  const [person] = await tx
+    .select()
+    .from(user)
+    .where(eq(user.id, userId))
+    .for("no key update");
+  return person ?? null;
+}
+
 // Per-request deduplication only — not a persistent cache
 export const getActiveLegalMembership = cache(
   async (
@@ -31,8 +44,11 @@ export const getActiveLegalMembership = cache(
 
 // Only live tenures block a new proposal. Manual follow-up records remain
 // visible through getActiveLegalMembership but must not mask a live tenure.
-export const getLiveLegalMembership = cache(async (userId: string) => {
-  const row = await db.query.legalMembership.findFirst({
+export async function findLiveLegalMembership(
+  userId: string,
+  executor: Pick<typeof db, "query"> = db,
+) {
+  const row = await executor.query.legalMembership.findFirst({
     where: and(
       eq(legalMembership.userId, userId),
       inArray(legalMembership.status, [...LIVE_TENURE_STATUSES]),
@@ -41,7 +57,9 @@ export const getLiveLegalMembership = cache(async (userId: string) => {
   });
 
   return row ?? null;
-});
+}
+
+export const getLiveLegalMembership = cache(findLiveLegalMembership);
 
 export function newMembershipSessionId() {
   return `mps_${nanoid(16)}`;

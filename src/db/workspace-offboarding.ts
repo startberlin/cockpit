@@ -14,23 +14,6 @@ export type Departure = {
   status: "alumni" | "cancelled";
 };
 
-export async function isOpenTransition(
-  store: Database,
-  userId: string,
-  requestId: string,
-) {
-  return Boolean(
-    await store.query.membershipTransitionRequest.findFirst({
-      columns: { id: true },
-      where: and(
-        eq(transition.userId, userId),
-        eq(transition.id, requestId),
-        inArray(transition.status, ["pending", "acknowledged"]),
-      ),
-    }),
-  );
-}
-
 export async function lockOpenDeparture(
   tx: Tx,
   userId: string,
@@ -113,7 +96,7 @@ async function departingIdentity(
       "The Workspace subject or primary address has changed. Review the departure.",
     );
   }
-  if (final && !expected)
+  if (!expected)
     throw new Error(
       "No saved Google subject confirms ownership. Review the departure.",
     );

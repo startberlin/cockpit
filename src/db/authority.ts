@@ -137,8 +137,10 @@ export const getUserAuthority = cache((userId: string) =>
   readUserAuthority(userId),
 );
 
-export async function getAllUserAuthorities(): Promise<UserAuthority[]> {
-  const authorityUsers = await db.query.user.findMany({
+export async function getAllUserAuthorities(
+  executor: Pick<typeof db, "query"> = db,
+): Promise<UserAuthority[]> {
+  const authorityUsers = await executor.query.user.findMany({
     columns: {
       id: true,
       status: true,
