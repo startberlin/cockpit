@@ -12,6 +12,10 @@ import type {
   SubmissionInput,
 } from "../lib/contracts";
 import { createJobboardHttp } from "../lib/http";
+import {
+  drainSubmissionEmailQueue,
+  nextSubmissionEmailWakeAt,
+} from "../lib/submission-email-delivery";
 import { createJobboardEmailQueue } from "./email-queue";
 import { createJobboardNotifications } from "./notifications";
 import {
@@ -292,10 +296,13 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal((await state(existing.id)).emailStatus, null);
 
     const exhausted = await createDue();
+    assert.equal(await queue.nextActionAt(), time.getTime());
     const claims = await Promise.all([queue.claimNext(), queue.claimNext()]);
     const [first] = claims.filter((claim) => claim !== null);
     assert.ok(first && typeof first === "object");
     assert.equal(claims.filter(Boolean).length, 1);
+    // A worker interrupted after claiming a row can wake once the claim expires.
+    assert.equal(await queue.nextActionAt(), time.getTime() + 15 * 60_000);
     assert.deepEqual(
       [first.email, first.companyName, first.jobTitle],
       [email, "Unverified Employer", "Employer supplied role"],
@@ -303,6 +310,7 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal(await queue.retry(first, 30), "pending");
     assert.equal(await queue.retry(first, 30), "stale");
     assert.equal(await queue.claimNext(), null);
+    assert.equal(await queue.nextActionAt(), time.getTime() + 30_000);
     time = new Date(time.getTime() + 30_000);
     const second = await queue.claimNext();
     assert.ok(second && typeof second === "object");
@@ -315,6 +323,68 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal(await queue.retry(third, 1), "exhausted");
     assert.equal((await state(exhausted)).emailStatus, "exhausted");
     assert.equal((await state(exhausted)).emailAttempts, 3);
+
+    const blocked = await createDue();
+    const later = await createDue();
+    const lockStarted = time.getTime();
+    const laterDue = lockStarted + 2 * 60_000;
+    await db
+      .update(notification)
+      .set({ emailNextActionAt: new Date(lockStarted - 60 * 60_000) })
+      .where(owned(blocked));
+    await db
+      .update(notification)
+      .set({ emailNextActionAt: new Date(laterDue) })
+      .where(owned(later));
+    const locker = await pool.connect();
+    let runsWhileLocked = 0;
+    const sentAt: number[] = [];
+    try {
+      await locker.query("BEGIN");
+      await locker.query(
+        "SELECT user_id FROM jobboard_submission_notification WHERE user_id = $1 AND submission_id = $2 FOR UPDATE",
+        [userId, blocked],
+      );
+      while (time.getTime() < lockStarted + 10 * 60_000) {
+        const totals = await drainSubmissionEmailQueue(queue, async (row) => {
+          assert.equal(
+            row.submissionId,
+            later,
+            "the locked row cannot be sent",
+          );
+          sentAt.push(time.getTime());
+          return "accepted";
+        });
+        const wakeAt = await nextSubmissionEmailWakeAt(
+          queue,
+          totals,
+          time.getTime(),
+        );
+        if (runsWhileLocked === 0) {
+          // A separate Inngest step might run after the other row is already due.
+          const delayedStep = laterDue + 2000;
+          assert.equal(
+            await nextSubmissionEmailWakeAt(queue, totals, delayedStep),
+            delayedStep + 1000,
+          );
+        }
+        assert.ok(wakeAt !== null && wakeAt > time.getTime());
+        time = new Date(wakeAt);
+        assert.ok(
+          ++runsWhileLocked <= 8,
+          "avoid polling a locked row every second",
+        );
+      }
+    } finally {
+      await locker.query("ROLLBACK");
+      locker.release();
+    }
+    assert.deepEqual(sentAt, [laterDue + 1000]);
+    assert.equal(
+      (await drainSubmissionEmailQueue(queue, async () => "accepted")).accepted,
+      1,
+    );
+    assert.equal((await state(blocked)).emailAttempts, 1);
 
     const lost = await createDue();
     const lostClaim = await queue.claimNext();

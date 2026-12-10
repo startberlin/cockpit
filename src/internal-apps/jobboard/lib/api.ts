@@ -22,7 +22,7 @@ export const jobboardApi = createJobboardHttp(
           data: { submissionId },
         });
       } catch {
-        // The scheduled sweep also processes committed rows when an event is lost.
+        // The daily production sweep recovers committed rows after a lost event.
         console.error(
           "[jobboard-email] Could not dispatch the outbox wake-up.",
         );
