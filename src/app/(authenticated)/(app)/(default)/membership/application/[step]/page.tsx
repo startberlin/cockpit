@@ -4,6 +4,7 @@ import db from "@/db";
 import { getActiveLegalMembership } from "@/db/membership";
 import { membershipApplication } from "@/db/schema/membership-application";
 import { getCurrentUser } from "@/db/user";
+import { hasPersonalMembershipSession } from "@/lib/personal-membership-action";
 import {
   StepBylaws,
   StepFees,
@@ -112,6 +113,7 @@ export default async function ApplicationStepPage({
 
     return (
       <StepReview
+        canSubmitPersonally={await hasPersonalMembershipSession(user.id)}
         user={user}
         legalMembershipId={legalMembershipId}
         draft={draft}

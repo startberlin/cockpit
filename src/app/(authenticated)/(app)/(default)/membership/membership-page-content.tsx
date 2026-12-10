@@ -1,11 +1,16 @@
 import { Suspense } from "react";
 import { PeopleStatusBadge } from "@/components/people-status-badge";
+import { getReconfirmationDeliveryState } from "@/db/membership";
 import { getNextPaymentDueDate } from "@/db/membership-payments";
 import type { MembershipTransitionRequest } from "@/db/membership-transitions";
 import type { User } from "@/db/schema/auth";
 import type { LegalMembershipStatus } from "@/db/schema/legal-membership";
 import { getStructuredMembershipState } from "@/lib/membership-status";
-import { formatParticipationDate } from "@/lib/user-status";
+import { hasPersonalMembershipSession } from "@/lib/personal-membership-action";
+import {
+  formatParticipationDate,
+  isActiveCockpitStatus,
+} from "@/lib/user-status";
 import { ContactDetailsCard } from "./contact-details-card";
 import { MembershipDetailsCard } from "./membership-details-card";
 import { MembershipDetailsSkeleton } from "./membership-details-skeleton";
@@ -13,6 +18,7 @@ import { MembershipHeroCard } from "./membership-hero-card";
 import { MembershipNoticeBlock } from "./membership-notice-block";
 import { deriveMembershipNotice } from "./membership-notice-state";
 import { MembershipOptions } from "./membership-options";
+import { RetryConfirmationButton } from "./retry-confirmation-button";
 
 interface MembershipPageContentProps {
   user: User;
@@ -36,10 +42,20 @@ export async function MembershipPageContent({
     pendingTransition,
   );
 
-  const nextPaymentDate =
+  const [nextPaymentDate, confirmationState] = await Promise.all([
     noticeType === "payment_not_started"
-      ? await getNextPaymentDueDate(user.id)
-      : null;
+      ? getNextPaymentDueDate(user.id)
+      : null,
+    activeLegalMembership?.status === "processing" &&
+    isActiveCockpitStatus(user.status)
+      ? getReconfirmationDeliveryState(user.id, activeLegalMembership.id)
+      : null,
+  ]);
+  const retryConfirmationId =
+    confirmationState === "awaiting_dispatch" &&
+    (await hasPersonalMembershipSession(user.id))
+      ? activeLegalMembership?.id
+      : undefined;
 
   const showMembershipDetails = user.status !== "onboarding";
   const showMembershipOptions =
@@ -50,6 +66,13 @@ export async function MembershipPageContent({
     <div className="flex flex-col gap-10">
       <div className="flex flex-col gap-4">
         <MembershipHeroCard
+          confirmationRetry={
+            retryConfirmationId ? (
+              <RetryConfirmationButton
+                legalMembershipId={retryConfirmationId}
+              />
+            ) : null
+          }
           membershipState={membershipState}
           legalMembershipStatus={legalMembershipStatus}
           userStatus={user.status}

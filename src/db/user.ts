@@ -5,12 +5,11 @@ import { cache } from "react";
 import { auth } from "@/lib/auth";
 import type { User } from "./schema/auth";
 
+export const getCurrentSession = cache(async () =>
+  auth.api.getSession({ headers: await headers() }),
+);
+
 export const getCurrentUser = cache(async () => {
-  const user = await auth.api.getSession({ headers: await headers() });
-
-  if (!user) {
-    return null;
-  }
-
-  return user.user as unknown as User;
+  const session = await getCurrentSession();
+  return session ? (session.user as unknown as User) : null;
 });

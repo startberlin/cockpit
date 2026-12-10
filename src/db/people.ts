@@ -26,6 +26,7 @@ import {
   directoryStatuses,
   getPeopleStatus,
   type PeopleStatus,
+  SYSTEM_USER_EMAIL,
 } from "@/lib/user-status";
 import { getOnboardingProgress } from "@/schema/onboarding-progress";
 import db from ".";
@@ -116,7 +117,7 @@ export async function getDepartmentHeadForDepartment(
   return row?.user ?? null;
 }
 
-export const SYSTEM_USER_EMAIL = "cockpit-system-user@start-berlin.com";
+export { SYSTEM_USER_EMAIL };
 
 const PEOPLE_PAGE_SIZE = 100;
 

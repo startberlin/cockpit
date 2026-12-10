@@ -112,6 +112,7 @@ describe("deriveMembershipNotice", () => {
       reason: null,
       keepPersonalEmail: null,
       personalEmailForNotification: null,
+      workspaceReview: null,
       requestedAt: new Date(),
       decidedAt: null,
       decidedByUserId: null,

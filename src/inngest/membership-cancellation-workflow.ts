@@ -1,13 +1,23 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import db from "@/db";
 import {
   getApprovalRecipients,
   getFyiRecipients,
   getPositionAssignments,
 } from "@/db/authority";
-import { session, user } from "@/db/schema/auth";
-import { legalMembership } from "@/db/schema/legal-membership";
+import {
+  executeMembershipDeparture,
+  legacyDepartureTenureId,
+} from "@/db/membership-departure";
+import { isMembershipTransitionOpen } from "@/db/membership-transitions";
+import { user } from "@/db/schema/auth";
 import { membershipTransitionRequest } from "@/db/schema/membership-transition-request";
+import {
+  finishWorkspaceDeparture,
+  lockOpenDeparture,
+  runWorkspaceDepartureStep,
+  suspendDepartingAccount,
+} from "@/db/workspace-offboarding";
 import MembershipCancellationAcknowledgementNeededEmail from "@/emails/membership/cancellation/membership-cancellation-acknowledgement-needed";
 import MembershipCancelledEmail from "@/emails/membership/cancellation/membership-cancelled";
 import MembershipTerminationFyiEmail from "@/emails/membership/cancellation/membership-termination-fyi";
@@ -18,6 +28,7 @@ import { sendEmail } from "@/lib/email";
 import { cancelMembershipMandate } from "@/lib/gocardless/membership-cancellation";
 import {
   deleteWorkspaceUser,
+  lookupDepartingWorkspaceUser,
   suspendWorkspaceUser,
 } from "@/lib/google-workspace/directory";
 import { events, inngest } from "@/lib/inngest";
@@ -31,6 +42,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
     id: "membership-cancellation-workflow",
     name: "Membership Cancellation Workflow",
     triggers: [{ event: events.cancellationRequested }],
+    idempotency: "event.data.transitionRequestId",
     cancelOn: [
       {
         event: events.cancellationRetracted.name,
@@ -38,12 +50,20 @@ export const membershipCancellationWorkflow = inngest.createFunction(
       },
     ],
   },
-  async ({ event, step }) => {
+  async ({ event, step, runId }) => {
     const { userId, transitionRequestId, requiresAcknowledgement, reason } =
       event.data;
 
     // Step 1: Read and cache user data before any mutations.
     const userData = await step.run("read-user-data", async () => {
+      if (
+        !(await isMembershipTransitionOpen(
+          userId,
+          transitionRequestId,
+          "cancellation",
+        ))
+      )
+        return null;
       const userRecord = await db.query.user.findFirst({
         where: (u, { eq: eqFn }) => eqFn(u.id, userId),
         columns: {
@@ -60,20 +80,6 @@ export const membershipCancellationWorkflow = inngest.createFunction(
         throw new Error(`User not found: ${userId}`);
       }
 
-      const lm = await db.query.legalMembership.findFirst({
-        where: (l, { eq: eqFn, and, inArray }) =>
-          and(
-            eqFn(l.userId, userId),
-            inArray(l.status, [
-              "active",
-              "admission_pending",
-              "application_pending",
-              "membership_reconfirmation_pending",
-            ]),
-          ),
-        columns: { id: true },
-      });
-
       return {
         firstName: userRecord.firstName,
         lastName: userRecord.lastName,
@@ -81,9 +87,9 @@ export const membershipCancellationWorkflow = inngest.createFunction(
         startEmail: userRecord.email,
         mandateId: userRecord.gocardlessMandateId,
         department: userRecord.department,
-        legalMembershipId: lm?.id ?? null,
       };
     });
+    if (!userData) return { outcome: "closed", transitionRequestId };
 
     const { startEmail, mandateId, personalEmail } = userData;
 
@@ -95,6 +101,14 @@ export const membershipCancellationWorkflow = inngest.createFunction(
       const sendAckEmails = async (
         opts: { isReminder: boolean } = { isReminder: false },
       ) => {
+        if (
+          !(await isMembershipTransitionOpen(
+            userId,
+            transitionRequestId,
+            "cancellation",
+          ))
+        )
+          return;
         const positions = await getPositionAssignments();
         const recipients = getApprovalRecipients(
           positions,
@@ -167,56 +181,71 @@ export const membershipCancellationWorkflow = inngest.createFunction(
     );
 
     // Step 3: Atomic cancellation transaction.
-    await step.run("execute-cancellation-transaction", async () => {
-      await db.transaction(async (tx) => {
-        if (userData.legalMembershipId) {
-          await tx
-            .update(legalMembership)
-            .set({ status: "cancelled", endedAt: new Date() })
-            .where(eq(legalMembership.id, userData.legalMembershipId));
-        }
-
-        // Only transition legalMembershipState to "former_member" if there
-        // was an active/pending legal membership being cancelled. If the user
-        // never had a legal membership (e.g. cancelled during onboarding),
-        // they should remain "not_member" rather than become "former_member".
-        await tx
-          .update(user)
-          .set({
-            status: "cancelled",
-            participationPausedAt: null,
-            legalMembershipState: userData.legalMembershipId
-              ? "former_member"
-              : undefined,
-          })
-          .where(eq(user.id, userId));
-
-        await tx.delete(session).where(eq(session.userId, userId));
+    const departure = await step.run("execute-cancellation-transaction", () =>
+      executeMembershipDeparture({
+        userId,
+        requestId: transitionRequestId,
+        type: "cancellation",
+        runId,
+      }),
+    );
+    if (departure?.applied === false) return;
+    // Older runs checkpointed this step without a return value.
+    const legalMembershipId = departure
+      ? departure.legalMembershipId
+      : legacyDepartureTenureId(userData);
+    const hadLegalMembership = departure
+      ? departure.hadLegalMembership
+      : legalMembershipId !== null;
+    if (legalMembershipId)
+      await step.sendEvent("stop-ended-tenure", {
+        name: events.membershipTenureEnded.name,
+        data: { userId, legalMembershipId },
       });
-    });
-
-    await step.run("write-audit-log-cancelled", async () => {
-      const subjectName =
-        `${userData.firstName} ${userData.lastName}`.trim() || userId;
-      await writeAuditLog({
-        category: "membership",
-        eventType: "membership.cancelled",
-        subject: { id: userId, name: subjectName },
-        metadata: {
-          legalMembershipId: userData.legalMembershipId,
-          reason,
-        },
-        description:
-          reason === "removed_by_board" ? "Removed by board" : "Self-requested",
-      });
-    });
-
-    // Step 4: Suspend Google Workspace account.
-    if (startEmail) {
-      await step.run("suspend-google-account", async () => {
-        await suspendWorkspaceUser(startEmail);
+    if (!departure) {
+      await step.run("write-audit-log-cancelled", async () => {
+        const subjectName =
+          `${userData.firstName} ${userData.lastName}`.trim() || userId;
+        await writeAuditLog({
+          category: "membership",
+          eventType: "membership.cancelled",
+          subject: { id: userId, name: subjectName },
+          metadata: {
+            legalMembershipId,
+            reason,
+          },
+          description:
+            reason === "removed_by_board"
+              ? "Removed by board"
+              : "Self-requested",
+        });
       });
     }
+
+    // Step 4: Suspend Google Workspace account.
+    const workspaceDeparture = {
+      userId,
+      transitionRequestId,
+      startEmail,
+      status: "cancelled" as const,
+    };
+    const suspended = workspaceDeparture.startEmail
+      ? await step.run("suspend-google-account", () =>
+          runWorkspaceDepartureStep(
+            db,
+            workspaceDeparture,
+            "suspension",
+            null,
+            () =>
+              suspendDepartingAccount(
+                db,
+                workspaceDeparture,
+                lookupDepartingWorkspaceUser,
+                suspendWorkspaceUser,
+              ),
+          ),
+        )
+      : null;
 
     // Step 5: Cancel GoCardless mandate.
     if (mandateId) {
@@ -228,8 +257,11 @@ export const membershipCancellationWorkflow = inngest.createFunction(
             gocardlessMandateId: null,
             gocardlessCustomerId: null,
             gocardlessSetupSessionId: null,
+            gocardlessBillingRequestId: null,
           })
-          .where(eq(user.id, userId));
+          .where(
+            and(eq(user.id, userId), eq(user.gocardlessMandateId, mandateId)),
+          );
       });
     }
 
@@ -238,7 +270,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
       const { renderToBuffer } = await import("@react-pdf/renderer");
       const pdfBuffer = await renderToBuffer(
         renderMembershipTransitionTemplate({
-          legalMembershipId: userData.legalMembershipId ?? "unknown",
+          legalMembershipId: legalMembershipId ?? "unknown",
           firstName: userData.firstName,
           lastName: userData.lastName,
           transitionType: "cancelled",
@@ -248,11 +280,11 @@ export const membershipCancellationWorkflow = inngest.createFunction(
         }),
       );
 
-      if (userData.legalMembershipId) {
+      if (legalMembershipId) {
         await archiveLegalDocument({
-          legalMembershipId: userData.legalMembershipId,
+          legalMembershipId,
           buffer: Buffer.from(pdfBuffer),
-          fileName: `membership-cancellation-${userData.legalMembershipId}.pdf`,
+          fileName: `membership-cancellation-${legalMembershipId}.pdf`,
           firstName: userData.firstName,
           lastName: userData.lastName,
         });
@@ -261,7 +293,6 @@ export const membershipCancellationWorkflow = inngest.createFunction(
 
     // Step 7: Send confirmation email to cached personal email.
     if (personalEmail) {
-      const hadLegalMembership = userData.legalMembershipId !== null;
       await step.run("send-cancellation-email", async () => {
         const subject = hadLegalMembership
           ? reason === "removed_by_board"
@@ -306,7 +337,6 @@ export const membershipCancellationWorkflow = inngest.createFunction(
       );
       const subjectName = `${userData.firstName} ${userData.lastName}`.trim();
       const terminatedOn = new Date().toISOString().substring(0, 10);
-      const hadLegalMembership = userData.legalMembershipId !== null;
       const emailSubject = hadLegalMembership
         ? `FYI: ${subjectName}'s START Berlin membership has ended`
         : `FYI: ${subjectName} has been removed from START Berlin`;
@@ -373,41 +403,77 @@ export const membershipCancellationWorkflow = inngest.createFunction(
 
     // Step 11: Erase personal data and mark request executed.
     await step.run("erase-personal-data", async () => {
-      await db
-        .update(user)
-        .set({
-          personalEmail: null,
-          phone: null,
-          street: null,
-          city: null,
-          state: null,
-          zip: null,
-          country: null,
-          birthDate: null,
-          department: null,
-          memberSinceDate: null,
-        })
-        .where(eq(user.id, userId));
+      await db.transaction(async (tx) => {
+        const request = await lockOpenDeparture(
+          tx,
+          userId,
+          transitionRequestId,
+          true,
+        );
+        if (request.status === "executed") return;
+        await tx
+          .update(user)
+          .set({
+            personalEmail: null,
+            phone: null,
+            street: null,
+            city: null,
+            state: null,
+            zip: null,
+            country: null,
+            birthDate: null,
+            image: null,
+            eventInviteEmail: null,
+            eventEmailPreference: null,
+            dataLastConfirmedAt: null,
+            department: null,
+            memberSinceDate: null,
+          })
+          .where(eq(user.id, userId));
 
-      await db
-        .update(membershipTransitionRequest)
-        .set({ status: "executed" })
-        .where(eq(membershipTransitionRequest.id, transitionRequestId));
+        await tx
+          .update(membershipTransitionRequest)
+          .set({ status: "executed" })
+          .where(eq(membershipTransitionRequest.id, transitionRequestId));
+      });
     });
 
     // Step 12: Wait 7 days before hard-deleting the workspace account.
+    if (suspended?.status === "manual_review")
+      return {
+        outcome: workspaceDeparture.status,
+        transitionRequestId,
+        workspaceCleanup: "manual_review",
+      };
     await step.sleep("wait-7d-before-deletion", "7d");
 
     // Step 13: Hard-delete Google Workspace account.
-    if (startEmail) {
-      await step.run("hard-delete-google-account", async () => {
-        await deleteWorkspaceUser(startEmail);
-      });
+    if (workspaceDeparture.startEmail) {
+      const cleanup = await step.run("hard-delete-google-account", () =>
+        runWorkspaceDepartureStep(
+          db,
+          workspaceDeparture,
+          "deletion",
+          suspended?.workspaceId,
+          () =>
+            finishWorkspaceDeparture(db, workspaceDeparture, {
+              workspaceId: suspended?.workspaceId,
+              lookup: lookupDepartingWorkspaceUser,
+              remove: deleteWorkspaceUser,
+            }),
+        ),
+      );
+      if (cleanup?.status === "manual_review")
+        return {
+          outcome: workspaceDeparture.status,
+          transitionRequestId,
+          workspaceCleanup: "manual_review",
+        };
     }
 
-    // Step 14: Null the start (START Berlin) email.
-    await step.run("null-start-email", async () => {
-      await db.update(user).set({ email: null }).where(eq(user.id, userId));
-    });
+    // Also finishes runs that already checkpointed the old deletion step.
+    await step.run("null-start-email", () =>
+      finishWorkspaceDeparture(db, workspaceDeparture),
+    );
   },
 );

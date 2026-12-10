@@ -1,11 +1,9 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { z } from "zod";
-import db from "@/db";
 import { getActiveLegalMembership } from "@/db/membership";
 import { createTransitionRequest } from "@/db/membership-transitions";
-import { user as userTable } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
 import { events, inngest } from "@/lib/inngest";
@@ -27,10 +25,9 @@ export const cancelMembershipAction = actionClient
     }
 
     if (parsedInput.personalEmail) {
-      await db
-        .update(userTable)
-        .set({ personalEmail: parsedInput.personalEmail })
-        .where(eq(userTable.id, user.id));
+      await updateProfileContact(user.id, {
+        personalEmail: parsedInput.personalEmail,
+      });
     }
 
     const personalEmailForNotification =

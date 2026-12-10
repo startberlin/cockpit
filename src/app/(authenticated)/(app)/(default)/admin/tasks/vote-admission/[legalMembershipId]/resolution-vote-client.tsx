@@ -54,12 +54,14 @@ const VOTE_BUTTONS: {
 ];
 
 interface ResolutionVoteClientProps {
+  canVotePersonally: boolean;
   resolution: ResolutionDetail;
   currentUserId: string;
   isParticipant: boolean;
 }
 
 export default function ResolutionVoteClient({
+  canVotePersonally,
   resolution,
   currentUserId,
   isParticipant,
@@ -74,7 +76,9 @@ export default function ResolutionVoteClient({
   const canVote =
     isParticipant && !hasVoted && resolution.status === "admission_pending";
 
-  const allVoted = resolution.participants.every((p) => p.vote != null);
+  const allVoted = resolution.participants.every(
+    (p) => p.userId === resolution.subject.id || p.vote != null,
+  );
 
   const resolutionVotes = resolution.participants.flatMap((p) =>
     p.vote != null ? [{ voterUserId: p.userId, value: p.vote.value }] : [],
@@ -100,7 +104,10 @@ export default function ResolutionVoteClient({
       }
 
       if (result?.validationErrors) {
-        toast.error("Invalid input. Please try again.");
+        toast.error(
+          result.validationErrors.value?._errors?.[0] ??
+            "Invalid input. Please try again.",
+        );
         return;
       }
 
@@ -205,7 +212,13 @@ export default function ResolutionVoteClient({
                 const isCurrentUser = participant.userId === currentUserId;
 
                 let statusCell: React.ReactNode;
-                if (participant.vote == null) {
+                if (participant.userId === resolution.subject.id) {
+                  statusCell = (
+                    <span className="text-muted-foreground text-sm">
+                      Recused
+                    </span>
+                  );
+                } else if (participant.vote == null) {
                   statusCell = (
                     <span className="text-muted-foreground text-sm">
                       Pending
@@ -307,7 +320,9 @@ export default function ResolutionVoteClient({
             <div>
               <p className="text-sm font-semibold">Cast Your Vote</p>
               <p className="text-sm text-muted-foreground mt-1">
-                Your vote is final and cannot be changed after submission.
+                {canVotePersonally
+                  ? "Your vote is final and cannot be changed after submission."
+                  : "Board members must cast their votes from their own accounts. Voting is disabled during impersonation."}
               </p>
             </div>
             <div className="flex flex-wrap gap-3">
@@ -315,7 +330,7 @@ export default function ResolutionVoteClient({
                 <Button
                   key={value}
                   variant={variant}
-                  disabled={isPending}
+                  disabled={isPending || !canVotePersonally}
                   onClick={() => handleVote(value)}
                 >
                   {label}
