@@ -1,8 +1,12 @@
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { NonRetriableError } from "inngest";
 import db from "@/db";
 import { lockMembershipUser } from "@/db/membership";
 import { createProposedPayment } from "@/db/membership-payments";
+import {
+  reconfirmationRunCanOwn,
+  releaseFailedReconfirmation,
+} from "@/db/reconfirmation-failures";
 import { user } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import MembershipAdmissionConfirmedEmail from "@/emails/membership/admission/membership-admission-confirmed";
@@ -35,11 +39,7 @@ function currentReconfirmation(
     eq(legalMembership.status, status),
     isNull(legalMembership.boardResolutionHash),
     isNull(legalMembership.endedAt),
-    // Earlier runs can have a checkpoint from before the workflow recorded its run ID.
-    or(
-      isNull(legalMembership.inngestRunId),
-      eq(legalMembership.inngestRunId, scope.runId),
-    ),
+    reconfirmationRunCanOwn(scope.userId, scope.legalMembershipId, scope.runId),
   );
 }
 
@@ -75,7 +75,14 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     id: "membership-reconfirmation-workflow",
     name: "Membership Reconfirmation Workflow",
     triggers: [{ event: events.reconfirmationSubmitted }],
-    idempotency: "event.data.legalMembershipId",
+    idempotency: "event.id",
+    onFailure: async ({ event, step }) => {
+      const { run_id: failedRunId, event: submission } = event.data;
+      const { userId, legalMembershipId } = submission.data;
+      await step.run("release-failed-reconfirmation", () =>
+        releaseFailedReconfirmation(userId, legalMembershipId, failedRunId),
+      );
+    },
     cancelOn: [
       {
         event: events.membershipTenureEnded.name,
@@ -162,10 +169,7 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
             eq(legalMembership.userId, lm.userId),
             eq(legalMembership.status, "processing"),
             isNull(legalMembership.boardResolutionHash),
-            or(
-              isNull(legalMembership.inngestRunId),
-              eq(legalMembership.inngestRunId, runId),
-            ),
+            reconfirmationRunCanOwn(lm.userId, legalMembershipId, runId),
           ),
         )
         .returning({ id: legalMembership.id });

@@ -9,7 +9,7 @@ import {
   setupMembershipTest,
 } from "./lib/membership-test-fixture";
 
-type TestEvent = { name: string; data: Record<string, unknown> };
+type TestEvent = { id?: string; name: string; data: Record<string, unknown> };
 type Wait = (name: string) => Promise<{ data: Record<string, unknown> } | null>;
 type Step = {
   run: (name: string, work: () => Promise<unknown>) => Promise<unknown>;
@@ -131,6 +131,23 @@ test("admission and effective departure share the current tenure", {
     });
     return id;
   }
+  type ArchiveApplication =
+    typeof import("./lib/archive-application-pdf").archiveMembershipApplicationPdf;
+  let archiveApplication: ArchiveApplication = async () => {
+    throw new Error("Unexpected test archive");
+  };
+  stubs["./lib/archive-application-pdf"] = {
+    archiveMembershipApplicationPdf: (
+      input: Parameters<ArchiveApplication>[0],
+    ) => archiveApplication(input),
+  };
+  const downloadedFiles: string[] = [];
+  stubs["@/lib/legal-documents/drive-archive"] = {
+    downloadArchivedDocument: async (id: string) => {
+      downloadedFiles.push(id);
+      return Buffer.from("synthetic archived document");
+    },
+  };
   const register = t.mock.method(inngest, "createFunction");
   function handler(moduleName: string): Handler {
     load(`@/inngest/${moduleName}`);
@@ -142,6 +159,9 @@ test("admission and effective departure share the current tenure", {
   const cancellation = handler("membership-cancellation-workflow");
   const transition = handler("membership-transition-workflow");
   const reconfirmationReminder = handler("reconfirmation-reminder-workflow");
+  const reconfirm = handler("membership-reconfirmation-workflow");
+  const reconfirmationOptions = register.mock.calls.at(-1)?.arguments[0];
+  assert.ok(reconfirmationOptions);
   const deliveredSubmissions: string[] = [];
   let onSubmitEvent: (() => Promise<void>) | undefined;
   t.mock.method(
@@ -641,7 +661,6 @@ test("admission and effective departure share the current tenure", {
         Array(2).fill(`membership-submission-${id}`),
       );
       assert.deepEqual(await signed(), signature);
-      const reconfirm = handler("membership-reconfirmation-workflow");
       const event = {
         name: events.reconfirmationSubmitted.name,
         data: { userId: subject.id, legalMembershipId: id },
@@ -665,6 +684,216 @@ test("admission and effective departure share the current tenure", {
         },
       });
       assert.equal((await tenure(id))?.status, "active");
+    },
+  );
+  await t.test(
+    "terminal archive failure releases only its own run so the same signed confirmation can finish",
+    async () => {
+      const subject = await person("supporting_alumni");
+      const id = await approvedAdmission(subject);
+      await db
+        .update(legalMembership)
+        .set({
+          status: "membership_reconfirmation_pending",
+          boardResolutionHash: null,
+          boardVotes: null,
+        })
+        .where(eq(legalMembership.id, id));
+      session.user = subject;
+      const sendsBefore = deliveredSubmissions.length;
+      assert.ok((await submit({ legalMembershipId: id })).data?.success);
+      const signed = () =>
+        db.query.membershipApplication.findFirst({
+          where: eq(membershipApplication.legalMembershipId, id),
+        });
+      const signature = await signed();
+      assert.equal(signature?.status, "submitted");
+      const event: TestEvent = {
+        id: deliveredSubmissions.at(-1),
+        name: events.reconfirmationSubmitted.name,
+        data: { userId: subject.id, legalMembershipId: id },
+      };
+      const firstRun = "failed-archive-run";
+      const nextRun = "replayed-archive-run";
+      const archiveError = new Error("Synthetic archive unavailable");
+      const failureHandler = reconfirmationOptions.onFailure;
+      assert.ok(failureHandler);
+      assert.equal(reconfirmationOptions.idempotency, "event.id");
+      async function terminalFailure(failedRunId: string) {
+        const terminal = failureHandler as unknown as (ctx: {
+          event: TestEvent;
+          runId: string;
+          step: Step;
+          error: Error;
+        }) => Promise<unknown>;
+        await terminal({
+          event: {
+            name: "inngest/function.failed",
+            data: {
+              function_id: "start-cockpit-membership-reconfirmation-workflow",
+              run_id: failedRunId,
+              event,
+              error: { name: archiveError.name, message: archiveError.message },
+            },
+          },
+          runId: "separate-failure-handler-run",
+          step,
+          error: archiveError,
+        });
+      }
+      const { getReconfirmationDeliveryState } = load(
+        "@/db/membership",
+      ) as typeof import("@/db/membership");
+      const delivery = () => getReconfirmationDeliveryState(subject.id, id);
+      let attempts = 0;
+      let archiveHealthy = false;
+      const fileId = "fixture-archived-confirmation";
+      archiveApplication = async (input) => {
+        attempts++;
+        assert.equal(input.applicationId, signature.id);
+        assert.equal(
+          input.submittedAt.toISOString(),
+          signature.submittedAt?.toISOString(),
+        );
+        assert.equal(input.applicationVersion, signature.applicationVersion);
+        assert.equal(input.feeTextVersion, signature.feeTextVersion);
+        if (!archiveHealthy) throw archiveError;
+        return { driveFileId: fileId };
+      };
+      const completed = new Map<string, unknown>();
+      const failingSteps: Step = {
+        ...step,
+        run: async (name, work) => {
+          if (name === "archive-membership-application") return work();
+          if (completed.has(name)) return completed.get(name);
+          const result = await step.run(name, work);
+          completed.set(name, result);
+          return result;
+        },
+      };
+      const maxAttempts = 1 + (reconfirmationOptions.retries ?? 4);
+      for (let i = 0; i < maxAttempts; i++) {
+        await assert.rejects(
+          reconfirm({ event, runId: firstRun, step: failingSteps }),
+          archiveError,
+        );
+        assert.equal((await tenure(id))?.inngestRunId, firstRun);
+        assert.equal(await delivery(), null);
+      }
+      assert.equal(attempts, maxAttempts);
+      assert.deepEqual(
+        await reconfirm({ event, runId: "concurrent-before-failure", step }),
+        { outcome: "closed", legalMembershipId: id },
+      );
+
+      await terminalFailure(firstRun);
+      await terminalFailure(firstRun);
+      assert.equal((await tenure(id))?.status, "processing");
+      assert.equal((await tenure(id))?.inngestRunId, null);
+      assert.equal(await delivery(), "awaiting_dispatch");
+      assert.deepEqual(await reconfirm({ event, runId: firstRun, step }), {
+        outcome: "closed",
+        legalMembershipId: id,
+      });
+      assert.ok((await submit({ legalMembershipId: id })).data?.success);
+      assert.ok((await submit({ legalMembershipId: id })).data?.success);
+      const dispatchId = `membership-submission-${id}`;
+      assert.deepEqual(deliveredSubmissions.slice(sendsBefore), [
+        dispatchId,
+        `${dispatchId}-retry-1`,
+        `${dispatchId}-retry-1`,
+      ]);
+
+      archiveHealthy = true;
+      const replay = { ...event, id: deliveredSubmissions.at(-1) };
+      const result = await reconfirm({
+        event: replay,
+        runId: nextRun,
+        step: {
+          ...step,
+          run: async (name, work) => {
+            if (name === "archive-membership-application") {
+              await terminalFailure(firstRun); // Late delivery must respect the new owner.
+              assert.equal((await tenure(id))?.inngestRunId, nextRun);
+              assert.equal(await delivery(), null);
+              assert.deepEqual(
+                await reconfirm({
+                  event: replay,
+                  runId: "concurrent-replay",
+                  step,
+                }),
+                { outcome: "closed", legalMembershipId: id },
+              );
+              // A stale runner with a cached first step still cannot activate over the current owner.
+              const stale = await reconfirm({
+                event,
+                runId: firstRun,
+                step: {
+                  ...step,
+                  run: (stepName, runStep) =>
+                    stepName === "load-subject-data"
+                      ? Promise.resolve(completed.get(stepName))
+                      : step.run(stepName, runStep),
+                },
+              });
+              assert.deepEqual(stale, {
+                outcome: "closed",
+                legalMembershipId: id,
+              });
+              assert.equal((await tenure(id))?.status, "processing");
+              return work();
+            }
+            return step.run(name, work);
+          },
+        },
+      });
+      assert.deepEqual(result, {
+        outcome: "reconfirmed",
+        legalMembershipId: id,
+      });
+      assert.deepEqual(await signed(), signature);
+      assert.equal(attempts, maxAttempts + 1);
+      assert.deepEqual(downloadedFiles, [fileId]);
+      const payments = (load("@/db/schema") as typeof import("@/db/schema"))
+        .membershipPayments;
+      assert.equal(
+        (
+          await db
+            .select({ id: payments.id })
+            .from(payments)
+            .where(eq(payments.userId, subject.id))
+        ).length,
+        1,
+      );
+      await terminalFailure(nextRun);
+      assert.equal((await tenure(id))?.status, "active");
+      assert.equal((await tenure(id))?.inngestRunId, nextRun);
+
+      session.user = officer;
+      const requestId = (await remove({ targetUserId: subject.id })).data
+        ?.requestId;
+      assert.ok(requestId);
+      await cancellation({
+        event: {
+          name: events.cancellationRequested.name,
+          data: {
+            userId: subject.id,
+            transitionRequestId: requestId,
+            requiresAcknowledgement: false,
+            reason: "removed_by_board",
+          },
+        },
+        runId: "exit-after-replay",
+        step,
+      });
+      await terminalFailure(nextRun);
+      assert.equal((await tenure(id))?.status, "cancelled");
+      assert.equal((await tenure(id))?.inngestRunId, nextRun);
+      assert.equal(await delivery(), null);
+      assert.deepEqual(
+        await reconfirm({ event: replay, runId: "replay-after-exit", step }),
+        { outcome: "closed", legalMembershipId: id },
+      );
     },
   );
 });
