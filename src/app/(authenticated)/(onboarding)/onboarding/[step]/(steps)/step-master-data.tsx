@@ -4,7 +4,6 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useHookFormAction } from "@next-safe-action/adapter-react-hook-form/hooks";
 import { AlertCircleIcon, InfoIcon, LockIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback } from "react";
 import { Controller } from "react-hook-form";
 import { PhoneNumberInput } from "@/components/phone-number-input";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -31,42 +30,23 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import type { User } from "@/db/schema/auth";
-import { authClient } from "@/lib/auth-client";
 import { handleError } from "@/lib/utils";
 import { stepMasterDataSchema } from "../onboarding-validation";
 import { completeOnboardingMasterDataStep } from "./step-master-data-action";
-
-const EVENT_EMAIL_PREF_STATUSES = [
-  "onboarding",
-  "member",
-  "supporting_alumni",
-] as const satisfies readonly User["status"][];
 
 interface StepMasterDataProps {
   user: User;
 }
 
 export function StepMasterData({ user }: StepMasterDataProps) {
-  const session = authClient.useSession();
   const router = useRouter();
-
-  const onCompletedStep = useCallback(() => {
-    if (!session?.data?.user) {
-      console.error("User not loaded/signed in. Can't refresh page.");
-      return;
-    }
-    const needsEventEmailStep = (
-      EVENT_EMAIL_PREF_STATUSES as readonly string[]
-    ).includes(user.status);
-    router.push(needsEventEmailStep ? "/onboarding/event-invites" : "/");
-  }, [router, session, user.status]);
 
   const { form, handleSubmitWithAction, action } = useHookFormAction(
     completeOnboardingMasterDataStep,
     zodResolver(stepMasterDataSchema),
     {
       actionProps: {
-        onSuccess: onCompletedStep,
+        onSuccess: ({ data }) => router.push(data.nextPath),
         onError: handleError,
       },
       formProps: {

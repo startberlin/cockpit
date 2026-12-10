@@ -1,6 +1,6 @@
 "use server";
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { after } from "next/server";
 import { returnValidationErrors } from "next-safe-action";
 import db from "@/db";
@@ -17,14 +17,18 @@ export const saveApplicationPersonalInfoAction = actionClient
   .action(async ({ ctx, parsedInput }) => {
     const { user } = ctx;
 
-    await db.transaction(async (tx) => {
+    const membershipStatus = await db.transaction(async (tx) => {
       const ownedMembership = await tx.query.legalMembership.findFirst({
-        where: (lm, { and, eq: eqFn }) =>
+        where: (lm, { and, eq: eqFn, inArray }) =>
           and(
             eqFn(lm.id, parsedInput.legalMembershipId),
             eqFn(lm.userId, user.id),
+            inArray(lm.status, [
+              "application_pending",
+              "membership_reconfirmation_pending",
+            ]),
           ),
-        columns: { id: true },
+        columns: { status: true },
       });
 
       if (!ownedMembership) {
@@ -35,22 +39,7 @@ export const saveApplicationPersonalInfoAction = actionClient
         });
       }
 
-      await tx
-        .update(userTable)
-        .set({
-          personalEmail: parsedInput.personalEmail,
-          phone: parsedInput.phone,
-          street: parsedInput.street,
-          city: parsedInput.city,
-          state: parsedInput.state,
-          zip: parsedInput.zip,
-          country: parsedInput.country,
-          birthDate: parsedInput.birthDate,
-          dataLastConfirmedAt: new Date(),
-        })
-        .where(eq(userTable.id, user.id));
-
-      await tx
+      const [saved] = await tx
         .insert(membershipApplication)
         .values({
           id: newId("membershipApplication"),
@@ -68,7 +57,10 @@ export const saveApplicationPersonalInfoAction = actionClient
         })
         .onConflictDoUpdate({
           target: membershipApplication.legalMembershipId,
-          setWhere: eq(membershipApplication.subjectUserId, user.id),
+          setWhere: and(
+            eq(membershipApplication.subjectUserId, user.id),
+            eq(membershipApplication.status, "draft"),
+          ),
           set: {
             personalEmail: parsedInput.personalEmail,
             phone: parsedInput.phone,
@@ -79,22 +71,48 @@ export const saveApplicationPersonalInfoAction = actionClient
             country: parsedInput.country,
             birthDate: parsedInput.birthDate,
           },
+        })
+        .returning({ id: membershipApplication.id });
+      if (!saved) {
+        return returnValidationErrors(applicationPersonalInfoSchema, {
+          legalMembershipId: {
+            _errors: ["This application is no longer editable."],
+          },
         });
+      }
+      await tx
+        .update(userTable)
+        .set({
+          personalEmail: parsedInput.personalEmail,
+          phone: parsedInput.phone,
+          street: parsedInput.street,
+          city: parsedInput.city,
+          state: parsedInput.state,
+          zip: parsedInput.zip,
+          country: parsedInput.country,
+          birthDate: parsedInput.birthDate,
+          dataLastConfirmedAt: new Date(),
+        })
+        .where(eq(userTable.id, user.id));
+
+      return ownedMembership.status;
     });
 
-    try {
-      await inngest.send({
-        name: events.applicationDraftStarted.name,
-        data: {
-          userId: user.id,
-          legalMembershipId: parsedInput.legalMembershipId,
-        },
-      });
-    } catch (err) {
-      console.error(
-        `[step-address] Failed to send applicationDraftStarted event for legalMembership ${parsedInput.legalMembershipId} (user ${user.id})`,
-        err,
-      );
+    if (membershipStatus === "membership_reconfirmation_pending") {
+      try {
+        await inngest.send({
+          name: events.applicationDraftStarted.name,
+          data: {
+            userId: user.id,
+            legalMembershipId: parsedInput.legalMembershipId,
+          },
+        });
+      } catch (err) {
+        console.error(
+          `[step-address] Failed to send applicationDraftStarted event for legalMembership ${parsedInput.legalMembershipId} (user ${user.id})`,
+          err,
+        );
+      }
     }
 
     after(() =>

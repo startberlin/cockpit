@@ -26,6 +26,23 @@ type OnboardingProgressUser = Pick<
 
 export type OnboardingProgress = "master-data" | "event-email" | "completed";
 
+export const ONBOARDING_STEPS = {
+  WELCOME: "welcome",
+  MASTER_DATA: "my-profile",
+  EVENT_EMAIL: "event-invites",
+} as const;
+
+export function getOnboardingPath(progress: OnboardingProgress) {
+  switch (progress) {
+    case "master-data":
+      return `/onboarding/${ONBOARDING_STEPS.MASTER_DATA}`;
+    case "event-email":
+      return `/onboarding/${ONBOARDING_STEPS.EVENT_EMAIL}`;
+    case "completed":
+      return "/membership";
+  }
+}
+
 export function getOnboardingProgress(
   user: OnboardingProgressUser,
 ): OnboardingProgress {

@@ -128,10 +128,23 @@ export const submitApplicationAction = actionClient
         return false;
       }
 
-      await tx
+      const [pending] = await tx
         .update(legalMembership)
         .set({ status: "processing" })
-        .where(eq(legalMembership.id, parsedInput.legalMembershipId));
+        .where(
+          and(
+            eq(legalMembership.id, parsedInput.legalMembershipId),
+            eq(legalMembership.status, preSubmissionStatus),
+          ),
+        )
+        .returning({ id: legalMembership.id });
+      if (!pending) {
+        return returnValidationErrors(submitApplicationSchema, {
+          legalMembershipId: {
+            _errors: ["This membership is no longer awaiting an application."],
+          },
+        });
+      }
 
       // Reconfirmation doesn't need board approval, so activate the user's
       // legal state in the same transaction. Otherwise paymentSetupAllowed

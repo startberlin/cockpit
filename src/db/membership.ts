@@ -31,8 +31,11 @@ export const getActiveLegalMembership = cache(
 
 // Only live tenures block a new proposal. Manual follow-up records remain
 // visible through getActiveLegalMembership but must not mask a live tenure.
-export const getLiveLegalMembership = cache(async (userId: string) => {
-  const row = await db.query.legalMembership.findFirst({
+export async function findLiveLegalMembership(
+  userId: string,
+  executor: Pick<typeof db, "query"> = db,
+) {
+  const row = await executor.query.legalMembership.findFirst({
     where: and(
       eq(legalMembership.userId, userId),
       inArray(legalMembership.status, [...LIVE_TENURE_STATUSES]),
@@ -41,7 +44,9 @@ export const getLiveLegalMembership = cache(async (userId: string) => {
   });
 
   return row ?? null;
-});
+}
+
+export const getLiveLegalMembership = cache(findLiveLegalMembership);
 
 export function newMembershipSessionId() {
   return `mps_${nanoid(16)}`;

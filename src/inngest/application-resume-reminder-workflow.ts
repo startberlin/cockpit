@@ -7,10 +7,8 @@ import { track } from "@/lib/posthog-server";
 
 const INACTIVE_STATUSES: readonly string[] = ["cancelled", "alumni"];
 
-// One-shot 30min nudge for users who started filling in their membership
-// application or reconfirmation but didn't submit. Fires from the first
-// draft save; idempotent per legalMembershipId so subsequent step saves
-// don't enqueue extra reminders.
+// Board admissions already send a profile or application reminder every three days.
+// Only reconfirmation drafts use this additional one-shot reminder.
 export const applicationResumeReminderWorkflow = inngest.createFunction(
   {
     id: "application-resume-reminder-workflow",
@@ -46,16 +44,11 @@ export const applicationResumeReminderWorkflow = inngest.createFunction(
       if (u.status && INACTIVE_STATUSES.includes(u.status)) return;
 
       const lm = await db.query.legalMembership.findFirst({
-        where: (l, { eq }) => eq(l.id, legalMembershipId),
+        where: (l, { and, eq }) =>
+          and(eq(l.id, legalMembershipId), eq(l.userId, userId)),
         columns: { status: true },
       });
-      if (
-        !lm ||
-        (lm.status !== "application_pending" &&
-          lm.status !== "membership_reconfirmation_pending")
-      ) {
-        return;
-      }
+      if (lm?.status !== "membership_reconfirmation_pending") return;
 
       const draft = await db.query.membershipApplication.findFirst({
         where: (ma, { eq }) => eq(ma.legalMembershipId, legalMembershipId),
@@ -63,19 +56,14 @@ export const applicationResumeReminderWorkflow = inngest.createFunction(
       });
       if (!draft || draft.status !== "draft") return;
 
-      const isReconfirmation =
-        lm.status === "membership_reconfirmation_pending";
-
       await sendEmail({
         from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
         to: u.email,
-        subject: isReconfirmation
-          ? "Finish confirming your membership"
-          : "Finish your membership application",
+        subject: "Finish confirming your membership",
         react: ApplicationResumeReminderEmail({
           firstName: u.firstName ?? "",
           applicationUrl: `${env.NEXT_PUBLIC_COCKPIT_URL}/membership`,
-          isReconfirmation,
+          isReconfirmation: true,
         }),
       });
 
