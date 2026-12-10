@@ -1,7 +1,11 @@
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import db from "@/db";
 import { lockMembershipUser } from "@/db/membership";
 import { createProposedPayment } from "@/db/membership-payments";
+import {
+  reconfirmationRunCanOwn,
+  releaseFailedReconfirmation,
+} from "@/db/reconfirmation-failures";
 import { user } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import MembershipAdmissionConfirmedEmail from "@/emails/membership/admission/membership-admission-confirmed";
@@ -21,7 +25,14 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     id: "membership-reconfirmation-workflow",
     name: "Membership Reconfirmation Workflow",
     triggers: [{ event: events.reconfirmationSubmitted }],
-    idempotency: "event.data.legalMembershipId",
+    idempotency: "event.id",
+    onFailure: async ({ event, step }) => {
+      const { run_id: failedRunId, event: submission } = event.data;
+      const { userId, legalMembershipId } = submission.data;
+      await step.run("release-failed-reconfirmation", () =>
+        releaseFailedReconfirmation(userId, legalMembershipId, failedRunId),
+      );
+    },
     cancelOn: [
       {
         event: events.membershipTenureEnded.name,
@@ -107,10 +118,7 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
             eq(legalMembership.userId, lm.userId),
             eq(legalMembership.status, "processing"),
             isNull(legalMembership.boardResolutionHash),
-            or(
-              isNull(legalMembership.inngestRunId),
-              eq(legalMembership.inngestRunId, runId),
-            ),
+            reconfirmationRunCanOwn(lm.userId, legalMembershipId, runId),
           ),
         )
         .returning({ id: legalMembership.id });
@@ -196,21 +204,25 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         if (!person || !isActiveCockpitStatus(person.status)) return false;
         const [live] = await tx
           .update(legalMembership)
-          .set({ status: "active" })
+          .set({ status: "active", inngestRunId: runId })
           .where(
             and(
               eq(legalMembership.id, legalMembershipId),
               eq(legalMembership.userId, person.id),
               eq(legalMembership.status, "processing"),
+              reconfirmationRunCanOwn(person.id, legalMembershipId, runId),
             ),
           )
           .returning({ id: legalMembership.id });
         if (!live) {
           const prior = await tx.query.legalMembership.findFirst({
             where: eq(legalMembership.id, legalMembershipId),
-            columns: { status: true },
+            columns: { status: true, inngestRunId: true },
           });
-          return prior?.status === "active";
+          return (
+            prior?.status === "active" &&
+            (prior.inngestRunId === null || prior.inngestRunId === runId)
+          );
         }
         await tx
           .update(user)
