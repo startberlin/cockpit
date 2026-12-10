@@ -70,7 +70,10 @@ export async function getWorkspaceUser(
       { timeout: 15_000 },
     );
 
-    return toCandidate(res.data);
+    const candidate = toCandidate(res.data);
+    if (!candidate)
+      throw new Error("Workspace returned an incomplete account identity.");
+    return candidate;
   } catch (error) {
     if (error instanceof Common.GaxiosError && error.response?.status === 404) {
       return null;
@@ -123,12 +126,12 @@ export async function findWorkspaceUserByEmail(email: string) {
 }
 
 export async function suspendWorkspaceUser(
-  email: string,
+  userKey: string,
   etag?: string,
 ): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
-      `[google-workspace disabled] suspendWorkspaceUser(${email}) — skipped`,
+      `[google-workspace disabled] suspendWorkspaceUser(${userKey}) — skipped`,
     );
     return;
   }
@@ -137,7 +140,7 @@ export async function suspendWorkspaceUser(
 
   await admin.users.update(
     {
-      userKey: email,
+      userKey,
       requestBody: { suspended: true },
     },
     { timeout: 15_000, headers: etag ? { "If-Match": etag } : undefined },
@@ -145,12 +148,12 @@ export async function suspendWorkspaceUser(
 }
 
 export async function deleteWorkspaceUser(
-  email: string,
+  userKey: string,
   etag?: string,
 ): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
-      `[google-workspace disabled] deleteWorkspaceUser(${email}) — skipped`,
+      `[google-workspace disabled] deleteWorkspaceUser(${userKey}) — skipped`,
     );
     return;
   }
@@ -159,7 +162,7 @@ export async function deleteWorkspaceUser(
 
   try {
     await admin.users.delete(
-      { userKey: email },
+      { userKey },
       { timeout: 15_000, headers: etag ? { "If-Match": etag } : undefined },
     );
   } catch (error) {

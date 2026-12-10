@@ -1,6 +1,7 @@
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import db from "@/db";
 import { account, user } from "@/db/schema/auth";
+import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
 
 type Store = Pick<typeof db, "query">;
 
@@ -29,7 +30,10 @@ export async function googleIdentityMatches(
     }),
     email
       ? store.query.user.findFirst({
-          where: sql`lower(${user.email}) = ${email.toLowerCase()}`,
+          where: and(
+            isNotNull(user.googleWorkspaceSubject),
+            sql`lower(${user.email}) = ${email.toLowerCase()}`,
+          ),
           columns: { id: true, googleWorkspaceSubject: true },
         })
       : undefined,
@@ -57,12 +61,23 @@ export async function googleIdentityMatches(
     )
   )
     return false;
+  if (target && (!target.email || target.status === "cancelled")) return false;
+  if (
+    target?.status === "alumni" &&
+    (await store.query.membershipTransitionRequest.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(transition.userId, target.id),
+        eq(transition.type, "alumni_request"),
+        inArray(transition.status, ["acknowledged", "executed"]),
+      ),
+    }))
+  )
+    return false;
   if (!target?.googleWorkspaceSubject) return true; // An ordinary unlinked profile can sign in for the first time.
   return (
     target.googleWorkspaceSubject === subject &&
     target.email !== null &&
-    target.status !== "cancelled" &&
-    target.status !== "alumni" &&
     (email === undefined || target.email.toLowerCase() === email.toLowerCase())
   );
 }

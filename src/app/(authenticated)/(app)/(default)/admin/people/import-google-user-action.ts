@@ -15,6 +15,7 @@ import {
   fetchWorkspaceUsersPage,
   getWorkspaceUser,
 } from "@/lib/google-workspace/directory";
+import { googleIdentityMatches } from "@/lib/google-workspace/identity";
 import { newId } from "@/lib/id";
 import { events, inngest } from "@/lib/inngest";
 import { can } from "@/lib/permissions/server";
@@ -97,6 +98,16 @@ export const importGoogleWorkspaceUserAction = actionClient
     });
 
     if (existingUser) {
+      if (
+        !(await googleIdentityMatches(
+          existingUser.id,
+          workspaceUser.id,
+          workspaceUser.primaryEmail,
+        ))
+      )
+        throw new Error(
+          "This Workspace account belongs to a different identity.",
+        );
       if (
         await db.query.profileReinvitation.findFirst({
           columns: { id: true },
@@ -240,6 +251,7 @@ export const importGoogleWorkspaceUserAction = actionClient
           id: newId("user"),
           name: `${parsedInput.firstName} ${parsedInput.lastName}`,
           email: workspaceUser.primaryEmail,
+          googleWorkspaceSubject: workspaceUser.id,
           firstName: parsedInput.firstName,
           lastName: parsedInput.lastName,
           personalEmail: "",

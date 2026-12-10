@@ -144,6 +144,8 @@ it("reinvites the same former profile through the admin action and welcome workf
     "@/env": {
       env: {
         DISABLE_GOOGLE_WORKSPACE: false,
+        BETTER_AUTH_SECRET: "synthetic-local-reinvitation-fixtures-secret",
+        BETTER_AUTH_URL: "http://localhost:3000",
         NEXT_PUBLIC_COCKPIT_URL: "http://localhost:3000",
       },
     },
@@ -948,6 +950,466 @@ it("reinvites the same former profile through the admin action and welcome workf
           })
         )?.status,
         "admission_pending",
+      );
+    },
+  );
+
+  await t.test(
+    "Finance resolves each open previous cycle; paid or resolved history stays attached to the original profile",
+    async () => {
+      const payments = load(
+        "./membership-payments",
+      ) as typeof import("./membership-payments");
+      for (const status of ["proposed", "pending", "submitted"] as const) {
+        const input = await former(`finance-${status}`);
+        const data = {
+          id: uid(`open-${status}`),
+          userId: input.userId,
+          status,
+          activationDate: "2090-01-01",
+          amount: 4000,
+          gocardlessPaymentId:
+            status === "proposed" ? null : uid(`provider-${status}`),
+        };
+        await db.insert(membershipPayments).values(data);
+        const prior = await db
+          .select()
+          .from(membershipPayments)
+          .where(eq(membershipPayments.id, data.id));
+        const size = directory.size;
+        assert.match(
+          (await submit(input)).error ?? "",
+          /Finance needs to resolve/,
+        );
+        assert.equal(directory.size, size);
+        assert.equal(await request(input.userId), undefined);
+        assert.deepEqual(
+          await db
+            .select()
+            .from(membershipPayments)
+            .where(eq(membershipPayments.id, data.id)),
+          prior,
+        );
+        if (status === "proposed")
+          assert.ok(
+            (await payments.getProposedPayments()).some(
+              (payment) => payment.id === data.id,
+            ),
+          );
+        // The independent finance process has settled or explicitly waived the old case.
+        await db
+          .update(membershipPayments)
+          .set({ status: status === "proposed" ? "declined" : "paid_out" })
+          .where(eq(membershipPayments.id, data.id));
+        const settled = await db
+          .select()
+          .from(membershipPayments)
+          .where(eq(membershipPayments.id, data.id));
+        assert.deepEqual(await submit(input), { error: null });
+        assert.deepEqual(
+          await db
+            .select()
+            .from(membershipPayments)
+            .where(eq(membershipPayments.id, data.id)),
+          settled,
+        );
+        assert.equal((await profile(input.userId))?.gocardlessMandateId, null);
+      }
+
+      const input = await former("fresh-cycle");
+      await db.insert(legalMembership).values({
+        id: uid("past-finance-tenure"),
+        userId: input.userId,
+        status: "cancelled",
+        startedAt: new Date("2000-01-01"),
+        endedAt: new Date("2001-01-01"),
+      });
+      const old = {
+        id: uid("past-paid"),
+        userId: input.userId,
+        status: "paid_out" as const,
+        activationDate: "2000-01-01",
+        amount: 4000,
+        gocardlessPaymentId: uid("paid-provider"),
+      };
+      await db.insert(membershipPayments).values(old);
+      assert.deepEqual(await submit(input), { error: null });
+      await db.insert(legalMembership).values({
+        id: uid("new-finance-tenure"),
+        userId: input.userId,
+        status: "active",
+        startedAt: new Date("2025-01-01"),
+        activatedAt: new Date("2025-01-10"),
+      });
+      await db
+        .update(user)
+        .set({
+          legalMembershipState: "active_member",
+          gocardlessMandateId: uid("new-mandate"),
+        })
+        .where(eq(user.id, input.userId));
+      const candidate = (await payments.getMembersNeedingProposal()).find(
+        (p) => p.id === input.userId,
+      );
+      assert.ok(candidate);
+      assert.equal(
+        await payments.batchCreateProposedPayments([
+          { ...candidate, gocardlessMandateId: uid("old-mandate") },
+        ]),
+        0,
+      );
+      assert.equal(await payments.batchCreateProposedPayments([candidate]), 1);
+      const periods = await db
+        .select()
+        .from(membershipPayments)
+        .where(eq(membershipPayments.userId, input.userId));
+      assert.equal(
+        periods.find((p) => p.status === "proposed")?.activationDate,
+        "2025-01-10",
+      );
+      assert.equal(
+        periods.find((p) => p.id === old.id)?.gocardlessPaymentId,
+        old.gocardlessPaymentId,
+      );
+    },
+  );
+
+  await t.test(
+    "admin and self-service edits cannot change the confirmed recipient during delivery",
+    async () => {
+      const input = await former("contact-hold");
+      assert.deepEqual(await submit(input), { error: null });
+      const job = events.at(-1);
+      assert.ok(job);
+      const before = messages.length;
+      const change = load(
+        `${path}change-personal-email-action`,
+      ).changePersonalEmailAction;
+      const other = await former("other-contact");
+      await assert.rejects(
+        change({
+          userId: input.userId,
+          personalEmail: "replacement@example.invalid",
+        }),
+        /welcome invitation/,
+      );
+      await assert.rejects(
+        change({ userId: other.userId, personalEmail: input.personalEmail }),
+        /welcome invitation/,
+      );
+      const original = actorId;
+      actorId = input.userId;
+      const master = load(
+        "@/app/(authenticated)/(onboarding)/onboarding/[step]/(steps)/step-master-data-action",
+      ).completeOnboardingMasterDataStep;
+      try {
+        await assert.rejects(
+          master({
+            personalEmail: "replacement@example.invalid",
+            phone: "+4915100000000",
+            birthDate: "2000-01-01",
+          }),
+          /welcome invitation/,
+        );
+        await master({
+          personalEmail: input.personalEmail.toUpperCase(),
+          phone: "+4915100000000",
+          birthDate: "2000-01-01",
+        });
+      } finally {
+        actorId = original;
+      }
+      assert.equal(
+        (await profile(input.userId))?.personalEmail,
+        input.personalEmail,
+      );
+      assert.equal(messages.length, before);
+      assert.equal(
+        (
+          await db
+            .select()
+            .from(auditLog)
+            .where(eq(auditLog.subjectId, input.userId))
+        ).filter((a) => a.eventType === "user.personal_email_changed").length,
+        0,
+      );
+      await runWorkflow(job);
+      assert.deepEqual(
+        messages.slice(before).map((m) => m.to),
+        [input.personalEmail, input.companyEmail],
+      );
+      const replacement = `${uid("new-private")}@example.invalid`;
+      await change({ userId: input.userId, personalEmail: replacement });
+      assert.equal((await profile(input.userId))?.personalEmail, replacement);
+    },
+  );
+
+  await t.test(
+    "Better Auth keeps the returning subject bound after welcome, while an unlinked ordinary profile can sign in",
+    async () => {
+      const input = await former("pinned");
+      assert.deepEqual(await submit(input), { error: null });
+      const job = events.at(-1);
+      assert.ok(job);
+      await runWorkflow(job);
+      const subject = lookup(input.companyEmail)?.id;
+      assert.ok(subject);
+      assert.equal(
+        (await profile(input.userId))?.googleWorkspaceSubject,
+        subject,
+      );
+      assert.equal(await request(input.userId), undefined);
+      // Exercise the configured provider-validation gate and the real adapter's account-creation hook with provider doubles.
+      const { auth } = load("../lib/auth.ts");
+      const verify = (id: string, email: string, sub: string, action: string) =>
+        auth.options.user.validateUserInfo({
+          user: { id, email },
+          source: {
+            method: "oauth",
+            action,
+            oauth: { providerId: "google", profile: { sub } },
+          },
+        });
+      const ctx = await auth.$context;
+      const foreign = uid("replacement-subject");
+      for (const action of ["link-account", "sign-in"]) {
+        assert.equal(
+          await verify(input.userId, input.companyEmail, subject, action),
+          undefined,
+        );
+        assert.equal(
+          (await verify(input.userId, input.companyEmail, foreign, action))
+            ?.error,
+          "workspace_identity_mismatch",
+        );
+      }
+      const blocked = await ctx.internalAdapter.linkAccount({
+        userId: input.userId,
+        providerId: "google",
+        accountId: foreign,
+      });
+      assert.ok(!blocked);
+      const bound = await ctx.internalAdapter.linkAccount({
+        userId: input.userId,
+        providerId: "google",
+        accountId: subject,
+      });
+      assert.equal(bound?.userId, input.userId);
+      const ordinary = await former("unlinked-login", {
+        status: "onboarding",
+        legalMembershipState: "not_member",
+      });
+      await db
+        .update(user)
+        .set({ email: ordinary.companyEmail })
+        .where(eq(user.id, ordinary.userId));
+      assert.equal(
+        await verify(
+          ordinary.userId,
+          ordinary.companyEmail,
+          foreign,
+          "link-account",
+        ),
+        undefined,
+      );
+      assert.equal(
+        (
+          await ctx.internalAdapter.linkAccount({
+            userId: ordinary.userId,
+            providerId: "google",
+            accountId: foreign,
+          })
+        )?.userId,
+        ordinary.userId,
+      );
+      assert.equal(
+        (
+          await verify(
+            ordinary.userId,
+            ordinary.companyEmail,
+            subject,
+            "sign-in",
+          )
+        )?.error,
+        "workspace_identity_mismatch",
+      );
+    },
+  );
+
+  await t.test(
+    "Workspace suspension and deletion require the saved subject, same primary address and current suspension",
+    async () => {
+      const input = await former("directory-check");
+      const original = uid("original-directory"),
+        replacement = uid("replacement-directory");
+      await db
+        .update(user)
+        .set({ email: input.companyEmail, googleWorkspaceSubject: original })
+        .where(eq(user.id, input.userId));
+      const req = uid("directory-request");
+      await db.insert(membershipTransitionRequest).values({
+        id: req,
+        userId: input.userId,
+        type: "cancellation",
+        status: "acknowledged",
+      });
+      const departure = {
+        userId: input.userId,
+        transitionRequestId: req,
+        startEmail: input.companyEmail,
+        status: "cancelled" as const,
+      };
+      const candidate = {
+        id: original,
+        primaryEmail: input.companyEmail,
+        creationTime: "2000-01-01",
+        suspended: false,
+        etag: "test-version",
+      };
+      const other = { ...candidate, id: replacement };
+      let addressOwner = candidate;
+      const read = async (key: string) =>
+        key === input.companyEmail
+          ? addressOwner
+          : key === original
+            ? candidate
+            : null;
+      const { suspendDepartingAccount } = load(
+        "./workspace-offboarding",
+      ) as typeof import("./workspace-offboarding");
+      const suspended: string[] = [];
+      const suspend = async (id: string) => {
+        suspended.push(id);
+        candidate.suspended = true;
+      };
+      addressOwner = other;
+      await assert.rejects(
+        suspendDepartingAccount(db, departure, read, suspend),
+        /subject or primary address/,
+      );
+      assert.deepEqual(suspended, []);
+      addressOwner = candidate;
+      assert.deepEqual(
+        await suspendDepartingAccount(db, departure, read, suspend),
+        { workspaceId: original },
+      );
+      assert.deepEqual(suspended, [original]);
+      await db
+        .update(membershipTransitionRequest)
+        .set({ status: "executed" })
+        .where(eq(membershipTransitionRequest.id, req));
+      const removed: string[] = [];
+      const cleanup = {
+        workspaceId: original,
+        lookup: read,
+        remove: async (id: string, etag?: string) => {
+          assert.equal(etag, candidate.etag);
+          removed.push(id);
+        },
+      };
+      candidate.suspended = false;
+      await assert.rejects(
+        finishWorkspaceDeparture(db, departure, cleanup),
+        /no longer suspended/,
+      );
+      candidate.suspended = true;
+      candidate.primaryEmail = "qa.renamed@start-berlin.com";
+      await assert.rejects(
+        finishWorkspaceDeparture(db, departure, cleanup),
+        /subject or primary address/,
+      );
+      candidate.primaryEmail = input.companyEmail;
+      addressOwner = other;
+      await assert.rejects(
+        finishWorkspaceDeparture(db, departure, cleanup),
+        /subject or primary address/,
+      );
+      assert.deepEqual(removed, []);
+      assert.equal((await profile(input.userId))?.email, input.companyEmail);
+      addressOwner = candidate;
+      await finishWorkspaceDeparture(db, departure, cleanup);
+      assert.deepEqual(removed, [original]);
+    },
+  );
+
+  await t.test(
+    "a checkpointed reconfirmation can neither reactivate a closed tenure nor propose a payment for it after return",
+    async () => {
+      const input = await former("stale-reconfirm");
+      const term = uid("closed-reconfirmation");
+      await db.insert(legalMembership).values({
+        id: term,
+        userId: input.userId,
+        status: "cancelled",
+        endedAt: new Date("2001-01-01"),
+      });
+      assert.deepEqual(await submit(input), { error: null });
+      const reconfirm = load(
+        "@/inngest/membership-reconfirmation-workflow",
+      ).membershipReconfirmationWorkflow;
+      const checkpoint = (target: string) =>
+        reconfirm({
+          event: { data: { userId: input.userId, legalMembershipId: term } },
+          step: {
+            run: async (id: string, fn: () => unknown) => {
+              if (id === target) return fn();
+              if (id === "load-subject-data")
+                return {
+                  userId: input.userId,
+                  firstName: "Fixture",
+                  lastName: "Return",
+                  email: input.companyEmail,
+                  userStatus: "supporting_alumni",
+                };
+              if (id === "archive-membership-application")
+                return { driveFileId: null };
+              if (id === "read-user-state-before-activation")
+                return {
+                  status: "supporting_alumni",
+                  department: null,
+                  batchNumber: null,
+                };
+              if (id === "activate-legal-membership") return true;
+              if (
+                [
+                  "write-audit-log-reconfirmed",
+                  "user-status-changed",
+                  "sync-system-groups-after-activation",
+                  "kick-mandate-setup-reminder",
+                ].includes(id)
+              )
+                return;
+              throw Error(`Unexpected step ${id}`);
+            },
+            sendEvent: async () => {},
+          },
+        });
+      assert.deepEqual(await checkpoint("activate-legal-membership"), {
+        outcome: "closed",
+        legalMembershipId: term,
+      });
+      await assert.rejects(
+        checkpoint("create-proposed-payment"),
+        /membership has ended/,
+      );
+      assert.equal(
+        (await profile(input.userId))?.legalMembershipState,
+        "former_member",
+      );
+      assert.equal(
+        (
+          await db.query.legalMembership.findFirst({
+            where: eq(legalMembership.id, term),
+          })
+        )?.status,
+        "cancelled",
+      );
+      assert.deepEqual(
+        await db
+          .select()
+          .from(membershipPayments)
+          .where(eq(membershipPayments.userId, input.userId)),
+        [],
       );
     },
   );

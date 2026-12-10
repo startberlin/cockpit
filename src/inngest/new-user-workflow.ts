@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 import { NonRetriableError } from "inngest";
 import db from "@/db";
 import { user as userTable } from "@/db/schema/auth";
@@ -6,6 +6,7 @@ import {
   cockpitAccessMessage,
   signInMessage,
 } from "@/emails/auth/welcome-messages";
+import { env } from "@/env";
 import { writeAuditLog } from "@/lib/audit-log";
 import { sendEmail } from "@/lib/email";
 import {
@@ -63,6 +64,30 @@ export const onboardNewUserWorkflow = inngest.createFunction(
       }
     });
 
+    if (googleUser.workspaceId && !env.DISABLE_GOOGLE_WORKSPACE) {
+      await step.run("bind-workspace-subject", async () => {
+        const owner = await loadTarget();
+        const [bound] = await db
+          .update(userTable)
+          .set({ googleWorkspaceSubject: googleUser.workspaceId })
+          .where(
+            and(
+              eq(userTable.id, owner.id),
+              eq(userTable.email, companyEmail),
+              eq(userTable.personalEmail, personalEmail),
+              or(
+                isNull(userTable.googleWorkspaceSubject),
+                eq(userTable.googleWorkspaceSubject, googleUser.workspaceId),
+              ),
+            ),
+          )
+          .returning({ id: userTable.id });
+        if (!bound)
+          throw new NonRetriableError(
+            "The invitation's Workspace identity has changed.",
+          );
+      });
+    }
     await step.sleep("wait-for-google-account-ready", "5m");
 
     await step.run("send-signin-instructions-email", async () => {

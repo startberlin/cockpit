@@ -84,7 +84,7 @@ export function ReinviteDialog({
         <DialogTitle>Reinvite {details.name}</DialogTitle>
         <DialogDescription>
           This restores Cockpit access as Supporting Alumni and keeps the
-          original batch and membership history. Previous roles and payment
+          original batch and membership history. Previous roles and mandate
           details are cleared. The board decides on admission separately, and
           the member sets up a new mandate after admission.
         </DialogDescription>

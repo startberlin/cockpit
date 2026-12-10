@@ -1,4 +1,4 @@
-import { and, count, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { newId } from "@/lib/id";
 import { unaccentSearch } from "@/lib/search";
 import db from ".";
@@ -183,7 +183,13 @@ export async function getProposedPayments(opts?: {
     .where(
       and(
         eq(membershipPayments.status, "proposed"),
-        sql`${membershipPayments.activationDate}::date <= ${today}::date`,
+        // Finance can resolve a former profile’s proposal even if it is not due yet.
+        or(
+          sql`${membershipPayments.activationDate}::date <= ${today}::date`,
+          opts?.requireMandate
+            ? undefined
+            : inArray(user.status, ["alumni", "cancelled"]),
+        ),
         // The finance digest only nudges about proposals it can actually act
         // on, so it excludes members without a GoCardless mandate — an
         // unfinished setup would otherwise generate a digest email every single
@@ -312,6 +318,7 @@ export async function getMembersNeedingProposal(): Promise<
     gocardlessMandateId: string;
     lastActivationDate: string | null;
     batchStartDate: string | null;
+    returnAdmissionDate: string | null;
   }>
 > {
   const today = new Date().toISOString().slice(0, 10);
@@ -328,6 +335,20 @@ export async function getMembersNeedingProposal(): Promise<
         LIMIT 1
       )`,
       batchStartDate: batch.startDate,
+      // Preserve coverage already paid or waived. Once it expires, the old
+      // cohort or an old fee cannot backdate a new tenure's first proposal.
+      returnAdmissionDate: sql<string | null>`(
+        SELECT coalesce(current_term.activated_at, current_term.started_at)::date::text
+        FROM legal_membership current_term
+        WHERE current_term.user_id = ${user.id} AND current_term.status = 'active'
+          AND (EXISTS (SELECT 1 FROM legal_membership old_term
+            WHERE old_term.user_id = current_term.user_id AND old_term.status = 'cancelled'
+              AND old_term.started_at <= current_term.started_at)
+            OR EXISTS (SELECT 1 FROM membership_transition_request departure
+            WHERE departure.user_id = current_term.user_id AND departure.status = 'executed'
+              AND departure.type IN ('cancellation', 'alumni_request') AND departure.requested_at <= current_term.started_at))
+        LIMIT 1
+      )`,
     })
     .from(user)
     .leftJoin(batch, eq(batch.number, user.batchNumber))
@@ -356,6 +377,7 @@ export async function getMembersNeedingProposal(): Promise<
       gocardlessMandateId: string;
       lastActivationDate: string | null;
       batchStartDate: string | null;
+      returnAdmissionDate: string | null;
     }>
   >;
 }
@@ -418,6 +440,7 @@ export async function batchCreateProposedPayments(
     gocardlessMandateId: string;
     lastActivationDate: string | null;
     batchStartDate?: string | null;
+    returnAdmissionDate?: string | null;
   }>,
 ): Promise<number> {
   if (members.length === 0) return 0;
@@ -446,7 +469,10 @@ export async function batchCreateProposedPayments(
     return {
       id: newId("membershipPaymentCycle"),
       userId: m.id,
-      activationDate,
+      activationDate:
+        m.returnAdmissionDate && m.returnAdmissionDate > activationDate
+          ? m.returnAdmissionDate
+          : activationDate,
       status: "proposed" as const,
       amount: 4000,
     };
