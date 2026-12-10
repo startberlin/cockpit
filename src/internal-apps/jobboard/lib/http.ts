@@ -218,7 +218,7 @@ export function createJobboardHttp(
         try {
           onSubmissionCommitted?.(result.id);
         } catch {
-          // The submission is durable; the scheduled worker can find its outbox.
+          // The submission is durable. Production has a daily recovery sweep.
           console.error(
             "[jobboard-api] Could not schedule the outbox wake-up.",
           );

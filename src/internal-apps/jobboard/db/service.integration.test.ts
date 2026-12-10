@@ -292,10 +292,16 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal((await state(existing.id)).emailStatus, null);
 
     const exhausted = await createDue();
+    assert.equal(await queue.nextWakeAt(0), time.getTime() + 1000);
     const claims = await Promise.all([queue.claimNext(), queue.claimNext()]);
     const [first] = claims.filter((claim) => claim !== null);
     assert.ok(first && typeof first === "object");
     assert.equal(claims.filter(Boolean).length, 1);
+    // A worker interrupted after claiming a row can wake once the claim expires.
+    assert.equal(
+      await queue.nextWakeAt(0),
+      time.getTime() + 15 * 60_000 + 1000,
+    );
     assert.deepEqual(
       [first.email, first.companyName, first.jobTitle],
       [email, "Unverified Employer", "Employer supplied role"],
@@ -303,6 +309,8 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal(await queue.retry(first, 30), "pending");
     assert.equal(await queue.retry(first, 30), "stale");
     assert.equal(await queue.claimNext(), null);
+    assert.equal(await queue.nextWakeAt(0), time.getTime() + 31_000);
+    assert.equal(await queue.nextWakeAt(60), time.getTime() + 61_000);
     time = new Date(time.getTime() + 30_000);
     const second = await queue.claimNext();
     assert.ok(second && typeof second === "object");

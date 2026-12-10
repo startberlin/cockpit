@@ -8,6 +8,7 @@ export const events = {
   jobboardSubmissionReceived: eventType("jobboard/submission.received", {
     schema: staticSchema<{ submissionId: string }>(),
   }),
+  jobboardSubmissionEmailsDue: eventType("jobboard/submission-emails.due"),
   userCreated: eventType("user.created", {
     schema: staticSchema<{
       firstName: string;

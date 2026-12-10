@@ -4,8 +4,12 @@ import type {
   JobboardEmailClaim,
 } from "../db/email-queue";
 
-type Queue = ReturnType<typeof createJobboardEmailQueue>;
+type Queue = Pick<
+  ReturnType<typeof createJobboardEmailQueue>,
+  "claimNext" | "finish" | "retry"
+>;
 type Send = (claim: JobboardEmailClaim) => Promise<"accepted" | "disabled">;
+export const SUBMISSION_EMAIL_RETRY_SECONDS = 60;
 
 function providerFailure(error: unknown) {
   const status =
@@ -51,7 +55,7 @@ export async function drainSubmissionEmailQueue(queue: Queue, send: Send) {
       outcome = providerFailure(error);
     }
     if (outcome === "throttled") {
-      const state = await queue.retry(claim, 60);
+      const state = await queue.retry(claim, SUBMISSION_EMAIL_RETRY_SECONDS);
       totals[state === "pending" ? "throttled" : state]++;
       break;
     }
