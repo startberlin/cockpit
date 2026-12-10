@@ -53,7 +53,12 @@ export const submitApplicationAction = actionClient
 
     const lm = await db.query.legalMembership.findFirst({
       where: eq(legalMembership.id, parsedInput.legalMembershipId),
-      columns: { status: true, userId: true, boardResolutionHash: true },
+      columns: {
+        status: true,
+        userId: true,
+        boardResolutionHash: true,
+        inngestRunId: true,
+      },
     });
 
     if (!lm || lm.userId !== user.id) {
@@ -88,7 +93,10 @@ export const submitApplicationAction = actionClient
     }
 
     if (draft.status === "submitted") {
-      if (lm.status === "processing")
+      if (
+        lm.status === "processing" &&
+        (lm.boardResolutionHash || !lm.inngestRunId)
+      )
         await notifyWorkflow(!lm.boardResolutionHash);
       return { success: true };
     }

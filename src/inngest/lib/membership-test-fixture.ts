@@ -85,5 +85,5 @@ export function setupMembershipTest(t: TestContext) {
   });
 
   const db = (load("@/db") as typeof import("@/db")).default;
-  return { load, db, session, messages };
+  return { load, db, session, messages, stubs };
 }

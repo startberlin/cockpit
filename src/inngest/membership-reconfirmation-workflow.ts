@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 import db from "@/db";
 import { lockMembershipUser } from "@/db/membership";
 import { createProposedPayment } from "@/db/membership-payments";
@@ -29,7 +29,7 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
       },
     ],
   },
-  async ({ event, step }) => {
+  async ({ event, step, runId }) => {
     const { legalMembershipId } = event.data;
 
     // Step 1: Load subject user and legal membership data.
@@ -97,6 +97,24 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
       if (!subjectUser) {
         throw new Error(`User not found: ${lm.userId}`);
       }
+
+      const [claimed] = await db
+        .update(legalMembership)
+        .set({ inngestRunId: runId })
+        .where(
+          and(
+            eq(legalMembership.id, legalMembershipId),
+            eq(legalMembership.userId, lm.userId),
+            eq(legalMembership.status, "processing"),
+            isNull(legalMembership.boardResolutionHash),
+            or(
+              isNull(legalMembership.inngestRunId),
+              eq(legalMembership.inngestRunId, runId),
+            ),
+          ),
+        )
+        .returning({ id: legalMembership.id });
+      if (!claimed) return null;
 
       return {
         userId: lm.userId,

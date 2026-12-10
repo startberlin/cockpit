@@ -34,7 +34,10 @@ export const getActiveLegalMembership = cache(
         eq(legalMembership.userId, userId),
         inArray(legalMembership.status, [...ACTIVE_TENURE_STATUSES]),
       ),
-      orderBy: desc(legalMembership.startedAt),
+      orderBy: [
+        asc(eq(legalMembership.status, "manual_followup")),
+        desc(legalMembership.startedAt),
+      ],
       columns: { id: true, status: true },
     });
 
@@ -60,6 +63,33 @@ export async function findLiveLegalMembership(
 }
 
 export const getLiveLegalMembership = cache(findLiveLegalMembership);
+
+export async function getReconfirmationDeliveryState(
+  userId: string,
+  legalMembershipId: string,
+) {
+  const tenure = await db.query.legalMembership.findFirst({
+    where: and(
+      eq(legalMembership.id, legalMembershipId),
+      eq(legalMembership.userId, userId),
+      isNull(legalMembership.boardResolutionHash),
+    ),
+    columns: { status: true, inngestRunId: true },
+    with: {
+      membershipApplication: { columns: { status: true, subjectUserId: true } },
+    },
+  });
+  if (tenure?.status === "membership_reconfirmation_pending")
+    return "awaiting_signature";
+  if (
+    tenure?.status === "processing" &&
+    !tenure.inngestRunId &&
+    tenure.membershipApplication?.status === "submitted" &&
+    tenure.membershipApplication.subjectUserId === userId
+  )
+    return "awaiting_dispatch";
+  return null;
+}
 
 export function newMembershipSessionId() {
   return `mps_${nanoid(16)}`;
