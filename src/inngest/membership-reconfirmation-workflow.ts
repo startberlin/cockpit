@@ -1,4 +1,5 @@
 import { and, eq, isNull } from "drizzle-orm";
+import { NonRetriableError } from "inngest";
 import db from "@/db";
 import { lockMembershipUser } from "@/db/membership";
 import { createProposedPayment } from "@/db/membership-payments";
@@ -19,6 +20,55 @@ import {
 import { renderAdmissionConfirmationTemplate } from "@/lib/legal-documents/templates/admission-confirmation";
 import { isActiveCockpitStatus } from "@/lib/user-status";
 import { archiveMembershipApplicationPdf } from "./lib/archive-application-pdf";
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+type ReconfirmationScope = {
+  userId: string;
+  legalMembershipId: string;
+  runId: string;
+};
+
+function currentReconfirmation(
+  scope: ReconfirmationScope,
+  status: "processing" | "active",
+) {
+  return and(
+    eq(legalMembership.id, scope.legalMembershipId),
+    eq(legalMembership.userId, scope.userId),
+    eq(legalMembership.status, status),
+    isNull(legalMembership.boardResolutionHash),
+    isNull(legalMembership.endedAt),
+    reconfirmationRunCanOwn(scope.userId, scope.legalMembershipId, scope.runId),
+  );
+}
+
+// Later steps can outlive a previously checkpointed activation. Lock the same
+// person and the precise tenure before issuing payments or disclosing documents.
+async function withCurrentReconfirmation<T>(
+  scope: ReconfirmationScope,
+  work: (tx: Tx, email: string) => Promise<T>,
+  expectedStatus: "processing" | "active" = "active",
+) {
+  const { userId } = scope;
+  return db.transaction(async (tx) => {
+    const person = await lockMembershipUser(tx, userId);
+    const [term] = await tx
+      .select({ id: legalMembership.id })
+      .from(legalMembership)
+      .where(currentReconfirmation(scope, expectedStatus))
+      .for("update");
+    if (
+      !term ||
+      !person?.email ||
+      (expectedStatus === "active" &&
+        person.legalMembershipState !== "active_member") ||
+      !isActiveCockpitStatus(person.status)
+    )
+      throw new NonRetriableError("The reconfirmed membership has ended.");
+    return work(tx, person.email);
+  });
+}
 
 export const membershipReconfirmationWorkflow = inngest.createFunction(
   {
@@ -42,6 +92,7 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
   },
   async ({ event, step, runId }) => {
     const { legalMembershipId } = event.data;
+    const scope = { userId: event.data.userId, legalMembershipId, runId };
 
     // Step 1: Load subject user and legal membership data.
     const subjectData = await step.run("load-subject-data", async () => {
@@ -150,6 +201,8 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
 
     if (!subjectData) return { outcome: "closed", legalMembershipId };
 
+    if (subjectData.userId !== event.data.userId)
+      throw new NonRetriableError("The reconfirmation subject has changed.");
     const subjectName =
       subjectData.firstName || subjectData.lastName
         ? `${subjectData.firstName} ${subjectData.lastName}`.trim()
@@ -159,26 +212,31 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     const { driveFileId: applicationFileDriveId } = await step.run(
       "archive-membership-application",
       () =>
-        archiveMembershipApplicationPdf({
-          legalMembershipId,
-          applicationId: subjectData.applicationId,
-          subjectName,
-          firstName: subjectData.firstName,
-          lastName: subjectData.lastName,
-          email: subjectData.personalEmail ?? undefined,
-          birthDate: subjectData.birthDate,
-          address: {
-            street: subjectData.street,
-            city: subjectData.city,
-            state: subjectData.state,
-            zip: subjectData.zip,
-            country: subjectData.country,
-          },
-          declarations: subjectData.declarations,
-          feeTextVersion: subjectData.feeTextVersion,
-          applicationVersion: subjectData.applicationVersion,
-          submittedAt: new Date(subjectData.submittedAt),
-        }),
+        withCurrentReconfirmation(
+          scope,
+          () =>
+            archiveMembershipApplicationPdf({
+              legalMembershipId,
+              applicationId: subjectData.applicationId,
+              subjectName,
+              firstName: subjectData.firstName,
+              lastName: subjectData.lastName,
+              email: subjectData.personalEmail ?? undefined,
+              birthDate: subjectData.birthDate,
+              address: {
+                street: subjectData.street,
+                city: subjectData.city,
+                state: subjectData.state,
+                zip: subjectData.zip,
+                country: subjectData.country,
+              },
+              declarations: subjectData.declarations,
+              feeTextVersion: subjectData.feeTextVersion,
+              applicationVersion: subjectData.applicationVersion,
+              submittedAt: new Date(subjectData.submittedAt),
+            }),
+          "processing",
+        ),
     );
 
     // Step 2b: Read user state before activation (replay-safe before-state).
@@ -205,23 +263,15 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         const [live] = await tx
           .update(legalMembership)
           .set({ status: "active", inngestRunId: runId })
-          .where(
-            and(
-              eq(legalMembership.id, legalMembershipId),
-              eq(legalMembership.userId, person.id),
-              eq(legalMembership.status, "processing"),
-              reconfirmationRunCanOwn(person.id, legalMembershipId, runId),
-            ),
-          )
+          .where(currentReconfirmation(scope, "processing"))
           .returning({ id: legalMembership.id });
         if (!live) {
           const prior = await tx.query.legalMembership.findFirst({
-            where: eq(legalMembership.id, legalMembershipId),
-            columns: { status: true, inngestRunId: true },
+            where: currentReconfirmation(scope, "active"),
+            columns: { id: true },
           });
           return (
-            prior?.status === "active" &&
-            (prior.inngestRunId === null || prior.inngestRunId === runId)
+            Boolean(prior) && person.legalMembershipState === "active_member"
           );
         }
         await tx
@@ -238,41 +288,61 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     );
     if (activated === false) return { outcome: "closed", legalMembershipId };
 
-    await step.sendEvent("user-status-changed", {
-      name: events.cockpitUserUpdated.name,
-      data: { id: subjectData.userId },
-    });
+    await step.run("user-status-changed", () =>
+      withCurrentReconfirmation(scope, () =>
+        inngest.send({
+          id: `reconfirmation-${legalMembershipId}-user-status-changed`,
+          name: events.cockpitUserUpdated.name,
+          data: { id: subjectData.userId },
+        }),
+      ),
+    );
 
-    await step.sendEvent("sync-system-groups-after-activation", {
-      name: events.userSystemGroupsSync.name,
-      data: {
-        userId: subjectData.userId,
-        before: userBeforeActivation,
-        after: {
-          status:
-            userBeforeActivation.status === "onboarding"
-              ? "member"
-              : userBeforeActivation.status,
-          department: userBeforeActivation.department,
-          batchNumber: userBeforeActivation.batchNumber,
-        },
-      },
-    });
+    await step.run("sync-system-groups-after-activation", () =>
+      withCurrentReconfirmation(scope, () =>
+        inngest.send({
+          id: `reconfirmation-${legalMembershipId}-sync-system-groups-after-activation`,
+          name: events.userSystemGroupsSync.name,
+          data: {
+            userId: subjectData.userId,
+            before: userBeforeActivation,
+            after: {
+              status:
+                userBeforeActivation.status === "onboarding"
+                  ? "member"
+                  : userBeforeActivation.status,
+              department: userBeforeActivation.department,
+              batchNumber: userBeforeActivation.batchNumber,
+            },
+          },
+        }),
+      ),
+    );
 
     // Kick off the mandate-setup reminder workflow; it self-checks current
     // mandate state at each tick so it's a no-op if the user already has one.
-    await step.sendEvent("kick-mandate-setup-reminder", {
-      name: events.mandateSetupNeeded.name,
-      data: { userId: subjectData.userId },
-    });
+    await step.run("kick-mandate-setup-reminder", () =>
+      withCurrentReconfirmation(scope, () =>
+        inngest.send({
+          id: `reconfirmation-${legalMembershipId}-kick-mandate-setup-reminder`,
+          name: events.mandateSetupNeeded.name,
+          data: { userId: subjectData.userId },
+        }),
+      ),
+    );
 
     await step.run("write-audit-log-reconfirmed", async () => {
-      await writeAuditLog({
-        category: "membership",
-        eventType: "membership.reconfirmation_completed",
-        subject: { id: subjectData.userId, name: subjectName },
-        metadata: { legalMembershipId },
-      });
+      await withCurrentReconfirmation(scope, (tx) =>
+        writeAuditLog(
+          {
+            category: "membership",
+            eventType: "membership.reconfirmation_completed",
+            subject: { id: subjectData.userId, name: subjectName },
+            metadata: { legalMembershipId },
+          },
+          tx,
+        ),
+      );
     });
 
     // Step 4: Create the first proposed membership payment. The finance digest
@@ -291,7 +361,9 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         }
       }
 
-      await createProposedPayment(subjectData.userId, activationDate);
+      await withCurrentReconfirmation(scope, (tx) =>
+        createProposedPayment(subjectData.userId, activationDate, tx),
+      );
     });
 
     // Step 5: Archive the admission confirmation PDF.
@@ -318,13 +390,15 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
 
         const buffer = Buffer.from(await renderToBuffer(element));
 
-        return archiveLegalDocument({
-          legalMembershipId,
-          buffer,
-          fileName: `admission-confirmation-${subjectData.firstName}-${subjectData.lastName}-${legalMembershipId}.pdf`,
-          firstName: subjectData.firstName,
-          lastName: subjectData.lastName,
-        });
+        return withCurrentReconfirmation(scope, () =>
+          archiveLegalDocument({
+            legalMembershipId,
+            buffer,
+            fileName: `admission-confirmation-${subjectData.firstName}-${subjectData.lastName}-${legalMembershipId}.pdf`,
+            firstName: subjectData.firstName,
+            lastName: subjectData.lastName,
+          }),
+        );
       },
     );
 
@@ -334,7 +408,9 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         throw new Error(`Missing email for user ${subjectData.userId}`);
       }
 
-      const attachments = [];
+      const attachments: NonNullable<
+        Parameters<typeof sendEmail>[0]["attachments"]
+      > = [];
 
       if (applicationFileDriveId) {
         attachments.push({
@@ -352,14 +428,18 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         });
       }
 
-      await sendEmail({
-        from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-        to: subjectData.email,
-        subject: "Your START Berlin membership is active",
-        react: MembershipAdmissionConfirmedEmail({
-          firstName: subjectData.firstName,
-        }),
-        attachments: attachments.length > 0 ? attachments : undefined,
+      await withCurrentReconfirmation(scope, async (_tx, email) => {
+        if (email !== subjectData.email)
+          throw new NonRetriableError("The reconfirmation recipient changed.");
+        await sendEmail({
+          from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+          to: subjectData.email,
+          subject: "Your START Berlin membership is active",
+          react: MembershipAdmissionConfirmedEmail({
+            firstName: subjectData.firstName,
+          }),
+          attachments: attachments.length > 0 ? attachments : undefined,
+        });
       });
     });
 

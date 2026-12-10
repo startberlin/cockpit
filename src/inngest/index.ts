@@ -23,6 +23,7 @@ import {
   positionAssignmentCreatedNotification,
   positionAssignmentDeletedNotification,
 } from "./position-assignment-notifications";
+import { profileReinvitationWorkflow } from "./profile-reinvitation";
 import { quickMandateSetupReminderWorkflow } from "./quick-mandate-setup-reminder-workflow";
 import { quickReconfirmationReminderWorkflow } from "./quick-reconfirmation-reminder-workflow";
 import { reconfirmationReminderWorkflow } from "./reconfirmation-reminder-workflow";
@@ -56,6 +57,7 @@ export const inngestFunctions = [
   membershipReconfirmationWorkflow,
   membershipTransitionWorkflow,
   onboardNewUserWorkflow,
+  profileReinvitationWorkflow,
   participationChangeNotifications,
   positionAssignmentCreatedNotification,
   positionAssignmentDeletedNotification,

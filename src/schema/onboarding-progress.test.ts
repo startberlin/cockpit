@@ -11,6 +11,7 @@ function user(overrides: Partial<User> = {}): User {
     id: "usr_123",
     name: "Ada Lovelace",
     email: "ada@example.com",
+    googleWorkspaceSubject: null,
     emailVerified: true,
     image: null,
     createdAt: now,

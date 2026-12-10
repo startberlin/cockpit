@@ -1,6 +1,8 @@
 import "server-only";
 
 import { type admin_directory_v1, Common, google } from "googleapis";
+import db from "@/db";
+import { findWorkspaceReviewAtAddress } from "@/db/profile-contact";
 import { env } from "@/env";
 import { createGoogleAuth } from "@/lib/google-auth";
 
@@ -8,6 +10,7 @@ const DIRECTORY_SCOPE = "https://www.googleapis.com/auth/admin.directory.user";
 const GROUP_SCOPE = "https://www.googleapis.com/auth/admin.directory.group";
 
 export interface WorkspaceUserCandidate {
+  etag?: string;
   id: string;
   primaryEmail: string;
   name: string;
@@ -17,7 +20,7 @@ export interface WorkspaceUserCandidate {
   creationTime: string | null;
 }
 
-function getDirectoryClient() {
+export function getDirectoryClient() {
   return google.admin({
     auth: createGoogleAuth(DIRECTORY_SCOPE),
     version: "directory_v1",
@@ -38,6 +41,7 @@ function toCandidate(
 
   return {
     id: user.id,
+    etag: user.etag ?? undefined,
     primaryEmail: user.primaryEmail,
     name: fullName || user.primaryEmail,
     givenName,
@@ -60,12 +64,18 @@ export async function getWorkspaceUser(
   const admin = getDirectoryClient();
 
   try {
-    const res = await admin.users.get({
-      projection: "basic",
-      userKey,
-    });
+    const res = await admin.users.get(
+      {
+        projection: "basic",
+        userKey,
+      },
+      { timeout: 15_000 },
+    );
 
-    return toCandidate(res.data);
+    const candidate = toCandidate(res.data);
+    if (!candidate)
+      throw new Error("Workspace returned an incomplete account identity.");
+    return candidate;
   } catch (error) {
     if (error instanceof Common.GaxiosError && error.response?.status === 404) {
       return null;
@@ -73,6 +83,13 @@ export async function getWorkspaceUser(
 
     throw error;
   }
+}
+
+// A disabled provider cannot establish that the account is absent.
+export async function lookupDepartingWorkspaceUser(userKey: string) {
+  if (env.DISABLE_GOOGLE_WORKSPACE)
+    throw new Error("Workspace verification is disabled.");
+  return getWorkspaceUser(userKey);
 }
 
 export interface WorkspaceUsersPage {
@@ -117,26 +134,35 @@ export async function findWorkspaceUserByEmail(email: string) {
   return await getWorkspaceUser(email.toLowerCase());
 }
 
-export async function suspendWorkspaceUser(email: string): Promise<void> {
+export async function suspendWorkspaceUser(
+  userKey: string,
+  etag?: string,
+): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
-      `[google-workspace disabled] suspendWorkspaceUser(${email}) — skipped`,
+      `[google-workspace disabled] suspendWorkspaceUser(${userKey}) — skipped`,
     );
     return;
   }
 
   const admin = getDirectoryClient();
 
-  await admin.users.update({
-    userKey: email,
-    requestBody: { suspended: true },
-  });
+  await admin.users.update(
+    {
+      userKey,
+      requestBody: { suspended: true },
+    },
+    { timeout: 15_000, headers: etag ? { "If-Match": etag } : undefined },
+  );
 }
 
-export async function deleteWorkspaceUser(email: string): Promise<void> {
+export async function deleteWorkspaceUser(
+  userKey: string,
+  etag?: string,
+): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
-      `[google-workspace disabled] deleteWorkspaceUser(${email}) — skipped`,
+      `[google-workspace disabled] deleteWorkspaceUser(${userKey}) — skipped`,
     );
     return;
   }
@@ -144,7 +170,10 @@ export async function deleteWorkspaceUser(email: string): Promise<void> {
   const admin = getDirectoryClient();
 
   try {
-    await admin.users.delete({ userKey: email });
+    await admin.users.delete(
+      { userKey },
+      { timeout: 15_000, headers: etag ? { "If-Match": etag } : undefined },
+    );
   } catch (error) {
     if (error instanceof Common.GaxiosError && error.response?.status === 404) {
       return;
@@ -221,6 +250,7 @@ export async function addGroupMember(
     return;
   }
 
+  if (await findWorkspaceReviewAtAddress(db, [userEmail.toLowerCase()])) return;
   const admin = getGroupClient();
 
   try {
@@ -251,6 +281,7 @@ export async function removeGroupMember(
     return;
   }
 
+  if (await findWorkspaceReviewAtAddress(db, [userEmail.toLowerCase()])) return;
   const admin = getGroupClient();
 
   try {

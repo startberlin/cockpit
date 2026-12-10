@@ -5,7 +5,10 @@ import { after } from "next/server";
 import { returnValidationErrors } from "next-safe-action";
 import db from "@/db";
 import { lockMembershipUser } from "@/db/membership";
-import { user as userTable } from "@/db/schema/auth";
+import {
+  lockInvitationAddresses,
+  updateProfileContact,
+} from "@/db/profile-contact";
 import { membershipApplication } from "@/db/schema/membership-application";
 import { actionClient } from "@/lib/action-client";
 import { newId } from "@/lib/id";
@@ -20,6 +23,7 @@ export const saveApplicationPersonalInfoAction = actionClient
     const { user } = ctx;
 
     const membershipStatus = await db.transaction(async (tx) => {
+      await lockInvitationAddresses(tx, [parsedInput.personalEmail]);
       const person = await lockMembershipUser(tx, user.id);
       if (!person || !isActiveCockpitStatus(person.status)) {
         return returnValidationErrors(applicationPersonalInfoSchema, {
@@ -90,9 +94,9 @@ export const saveApplicationPersonalInfoAction = actionClient
           },
         });
       }
-      await tx
-        .update(userTable)
-        .set({
+      await updateProfileContact(
+        user.id,
+        {
           personalEmail: parsedInput.personalEmail,
           phone: parsedInput.phone,
           street: parsedInput.street,
@@ -102,8 +106,9 @@ export const saveApplicationPersonalInfoAction = actionClient
           country: parsedInput.country,
           birthDate: parsedInput.birthDate,
           dataLastConfirmedAt: new Date(),
-        })
-        .where(eq(userTable.id, user.id));
+        },
+        tx,
+      );
 
       return ownedMembership.status;
     });

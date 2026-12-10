@@ -1,5 +1,22 @@
-import { boolean, pgEnum, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import {
+  boolean,
+  index,
+  jsonb,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+} from "drizzle-orm/pg-core";
 import { user } from "./auth";
+
+export type WorkspaceOffboardingReview = {
+  status: "manual_review";
+  phase: "suspension" | "deletion";
+  reason: string;
+  startEmail: string;
+  workspaceId: string | null;
+};
 
 export const membershipTransitionType = pgEnum("membership_transition_type", [
   "cancellation",
@@ -39,6 +56,8 @@ export const membershipTransitionRequest = pgTable(
     reason: membershipTransitionReason("reason"),
     keepPersonalEmail: boolean("keep_personal_email"),
     personalEmailForNotification: text("personal_email_for_notification"),
+    workspaceReview:
+      jsonb("workspace_review").$type<WorkspaceOffboardingReview>(),
     requestedAt: timestamp("requested_at").notNull().defaultNow(),
     decidedAt: timestamp("decided_at"),
     decidedByUserId: text("decided_by_user_id").references(() => user.id, {
@@ -50,6 +69,11 @@ export const membershipTransitionRequest = pgTable(
       .defaultNow()
       .$onUpdate(() => new Date()),
   },
+  (t) => [
+    index("transition_workspace_review_email_idx")
+      .on(sql`lower(${t.workspaceReview}->>'startEmail')`)
+      .where(sql`${t.workspaceReview} is not null`),
+  ],
 );
 
 export type MembershipTransitionRequest =

@@ -5,6 +5,7 @@ import {
   auditLog,
   legalMembership,
   membershipTransitionRequest,
+  profileReinvitation,
   session,
   user,
 } from "@/db/schema";
@@ -121,6 +122,9 @@ export async function executeMembershipDeparture({
           : person.legalMembershipState,
       })
       .where(eq(user.id, userId));
+    await tx
+      .delete(profileReinvitation)
+      .where(eq(profileReinvitation.userId, userId));
     await tx.delete(session).where(eq(session.userId, userId));
 
     const legalMembershipId = tenure?.id ?? null;

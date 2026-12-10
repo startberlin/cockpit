@@ -49,18 +49,7 @@ export async function reconcileMembershipPaymentByBillingRequestId(
     return { status: "already_active", hostedRedirect: "/membership" };
   }
 
-  return reconcileMembershipPayment(member, billingRequestId);
-}
-
-async function reconcileMembershipPayment(
-  member: {
-    id: string;
-    gocardlessMandateId: string | null;
-  },
-  billingRequestId: string,
-): Promise<MembershipReconciliationResult> {
-  const billingRequest = await getBillingRequest(billingRequestId);
-  const customerId = billingRequest.customerId ?? null;
+  const customerId = billingRequest.customerId;
   const mandateId = billingRequest.mandateId ?? null;
 
   if (billingRequest.status === "cancelled") {
@@ -80,7 +69,7 @@ async function reconcileMembershipPayment(
 
   // Conditional write: if a concurrent reconciliation already stored a mandate
   // (two fulfilled webhooks racing), don't overwrite it with a different one.
-  await db
+  const [updated] = await db
     .update(user)
     .set({
       gocardlessMandateId: mandateId,
@@ -88,7 +77,28 @@ async function reconcileMembershipPayment(
       gocardlessSetupSessionId: null,
       gocardlessBillingRequestId: null,
     })
-    .where(and(eq(user.id, member.id), isNull(user.gocardlessMandateId)));
+    .where(
+      and(
+        eq(user.id, member.id),
+        eq(user.gocardlessCustomerId, customerId),
+        isNull(user.gocardlessMandateId),
+      ),
+    )
+    .returning({ id: user.id });
+
+  if (!updated) {
+    const current = await getUserByCustomerId(customerId);
+    if (
+      !current ||
+      current.id !== member.id ||
+      current.gocardlessMandateId !== mandateId
+    ) {
+      return {
+        status: "failed",
+        message: "This setup no longer belongs to the current membership.",
+      };
+    }
+  }
 
   // Send mandateActivated regardless — if another concurrent write won, the
   // reminder workflows still need to be cancelled.

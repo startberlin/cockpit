@@ -43,6 +43,7 @@ import {
   membershipTransitionType,
 } from "./membership-transition-request";
 import { paymentProposalDigestLog } from "./payment-proposal-digest";
+import { profileReinvitation } from "./profile-reinvitation";
 import { systemSettings } from "./system-settings";
 
 // Define relations here to avoid circular dependencies between schema files
@@ -91,6 +92,7 @@ export const schema = {
   session,
   account,
   verification,
+  profileReinvitation,
   auditLog,
   organizationPosition,
   accessGrant,
@@ -140,4 +142,5 @@ export * from "./membership-application";
 export * from "./membership-payments";
 export * from "./membership-transition-request";
 export * from "./payment-proposal-digest";
+export * from "./profile-reinvitation";
 export * from "./system-settings";

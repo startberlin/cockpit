@@ -2,6 +2,11 @@
 
 import { after } from "next/server";
 import db from "@/db";
+import {
+  findReservedAddress,
+  findWorkspaceReviewAtAddress,
+  lockInvitationAddresses,
+} from "@/db/profile-contact";
 import { user as userTable } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import { actionClient } from "@/lib/action-client";
@@ -11,6 +16,7 @@ import {
   fetchWorkspaceUsersPage,
   getWorkspaceUser,
 } from "@/lib/google-workspace/directory";
+import { googleIdentityMatches } from "@/lib/google-workspace/identity";
 import { newId } from "@/lib/id";
 import { events, inngest } from "@/lib/inngest";
 import { can } from "@/lib/permissions/server";
@@ -83,6 +89,12 @@ export const importGoogleWorkspaceUserAction = actionClient
       throw new Error("The selected Google Workspace user no longer exists.");
     }
 
+    if (
+      await findWorkspaceReviewAtAddress(db, [
+        workspaceUser.primaryEmail.toLowerCase(),
+      ])
+    )
+      throw new Error("This Workspace address is held for offboarding review.");
     if (workspaceUser.suspended) {
       throw new Error("Suspended Google Workspace users cannot be imported.");
     }
@@ -93,6 +105,26 @@ export const importGoogleWorkspaceUserAction = actionClient
     });
 
     if (existingUser) {
+      if (
+        !(await googleIdentityMatches(
+          existingUser.id,
+          workspaceUser.id,
+          workspaceUser.primaryEmail,
+        ))
+      )
+        throw new Error(
+          "This Workspace account belongs to a different identity.",
+        );
+      if (
+        await db.query.profileReinvitation.findFirst({
+          columns: { id: true },
+          where: (i, { eq }) => eq(i.userId, existingUser.id),
+        })
+      ) {
+        throw new Error(
+          "This profile is being reinvited through its invitation.",
+        );
+      }
       // Idempotent recovery: user already imported (e.g. previous inngest.send
       // failed after the transaction committed). Resend events and return success.
       await inngest.send({
@@ -216,12 +248,17 @@ export const importGoogleWorkspaceUserAction = actionClient
         : null;
 
     const createdUser = await db.transaction(async (tx) => {
+      const addresses = [workspaceUser.primaryEmail.toLowerCase()];
+      await lockInvitationAddresses(tx, addresses);
+      if (await findReservedAddress(tx, addresses))
+        throw new Error("This address is reserved for a profile reinvitation.");
       const [createdUser] = await tx
         .insert(userTable)
         .values({
           id: newId("user"),
           name: `${parsedInput.firstName} ${parsedInput.lastName}`,
           email: workspaceUser.primaryEmail,
+          googleWorkspaceSubject: workspaceUser.id,
           firstName: parsedInput.firstName,
           lastName: parsedInput.lastName,
           personalEmail: "",

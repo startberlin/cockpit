@@ -12,6 +12,12 @@ import {
 import { isMembershipTransitionOpen } from "@/db/membership-transitions";
 import { user } from "@/db/schema/auth";
 import { membershipTransitionRequest } from "@/db/schema/membership-transition-request";
+import {
+  finishWorkspaceDeparture,
+  lockOpenDeparture,
+  runWorkspaceDepartureStep,
+  suspendDepartingAccount,
+} from "@/db/workspace-offboarding";
 import MembershipCancelledEmail from "@/emails/membership/cancellation/membership-cancelled";
 import MembershipTerminationFyiEmail from "@/emails/membership/cancellation/membership-termination-fyi";
 import MembershipSupportingAlumniConfirmedEmail from "@/emails/membership/transition/membership-supporting-alumni-confirmed";
@@ -25,6 +31,7 @@ import { sendEmail } from "@/lib/email";
 import { cancelMembershipMandate } from "@/lib/gocardless/membership-cancellation";
 import {
   deleteWorkspaceUser,
+  lookupDepartingWorkspaceUser,
   suspendWorkspaceUser,
 } from "@/lib/google-workspace/directory";
 import { events, inngest } from "@/lib/inngest";
@@ -461,12 +468,29 @@ export const membershipTransitionWorkflow = inngest.createFunction(
       });
 
     // Step 6: Suspend Google account.
-    if (requestData.startEmail) {
-      const startEmail = requestData.startEmail;
-      await step.run("suspend-google-account", async () => {
-        await suspendWorkspaceUser(startEmail);
-      });
-    }
+    const workspaceDeparture = {
+      userId,
+      transitionRequestId,
+      startEmail: requestData.startEmail,
+      status: "alumni" as const,
+    };
+    const suspended = workspaceDeparture.startEmail
+      ? await step.run("suspend-google-account", () =>
+          runWorkspaceDepartureStep(
+            db,
+            workspaceDeparture,
+            "suspension",
+            null,
+            () =>
+              suspendDepartingAccount(
+                db,
+                workspaceDeparture,
+                lookupDepartingWorkspaceUser,
+                suspendWorkspaceUser,
+              ),
+          ),
+        )
+      : null;
 
     // Step 7: Cancel GoCardless mandate.
     if (requestData.mandateId) {
@@ -479,8 +503,11 @@ export const membershipTransitionWorkflow = inngest.createFunction(
             gocardlessMandateId: null,
             gocardlessCustomerId: null,
             gocardlessSetupSessionId: null,
+            gocardlessBillingRequestId: null,
           })
-          .where(eq(user.id, userId));
+          .where(
+            and(eq(user.id, userId), eq(user.gocardlessMandateId, mandateId)),
+          );
       });
     }
 
@@ -635,43 +662,78 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
     // Step 12: Erase personal data (personal email optionally preserved).
     await step.run("erase-personal-data", async () => {
-      await db
-        .update(user)
-        .set({
-          personalEmail: keepPersonalEmail ? undefined : null,
-          phone: null,
-          street: null,
-          city: null,
-          state: null,
-          zip: null,
-          country: null,
-          birthDate: null,
-          department: null,
-          memberSinceDate: null,
-        })
-        .where(eq(user.id, userId));
+      await db.transaction(async (tx) => {
+        const request = await lockOpenDeparture(
+          tx,
+          userId,
+          transitionRequestId,
+          true,
+        );
+        if (request.status === "executed") return;
+        await tx
+          .update(user)
+          .set({
+            personalEmail: keepPersonalEmail ? undefined : null,
+            phone: null,
+            street: null,
+            city: null,
+            state: null,
+            zip: null,
+            country: null,
+            birthDate: null,
+            image: null,
+            eventInviteEmail: null,
+            eventEmailPreference: null,
+            dataLastConfirmedAt: null,
+            department: null,
+            memberSinceDate: null,
+          })
+          .where(eq(user.id, userId));
 
-      await db
-        .update(membershipTransitionRequest)
-        .set({ status: "executed" })
-        .where(eq(membershipTransitionRequest.id, transitionRequestId));
+        await tx
+          .update(membershipTransitionRequest)
+          .set({ status: "executed" })
+          .where(eq(membershipTransitionRequest.id, transitionRequestId));
+      });
     });
 
     // Step 13: Wait 7 days before hard-deleting workspace account.
+    if (suspended?.status === "manual_review")
+      return {
+        outcome: workspaceDeparture.status,
+        transitionRequestId,
+        workspaceCleanup: "manual_review",
+      };
     await step.sleep("wait-7d-before-deletion", "7d");
 
     // Step 14: Hard-delete Google Workspace account.
-    if (requestData.startEmail) {
-      const startEmail = requestData.startEmail;
-      await step.run("hard-delete-google-account", async () => {
-        await deleteWorkspaceUser(startEmail);
-      });
+    if (workspaceDeparture.startEmail) {
+      const cleanup = await step.run("hard-delete-google-account", () =>
+        runWorkspaceDepartureStep(
+          db,
+          workspaceDeparture,
+          "deletion",
+          suspended?.workspaceId,
+          () =>
+            finishWorkspaceDeparture(db, workspaceDeparture, {
+              workspaceId: suspended?.workspaceId,
+              lookup: lookupDepartingWorkspaceUser,
+              remove: deleteWorkspaceUser,
+            }),
+        ),
+      );
+      if (cleanup?.status === "manual_review")
+        return {
+          outcome: workspaceDeparture.status,
+          transitionRequestId,
+          workspaceCleanup: "manual_review",
+        };
     }
 
-    // Step 15: Null the start email.
-    await step.run("null-start-email", async () => {
-      await db.update(user).set({ email: null }).where(eq(user.id, userId));
-    });
+    // Also finishes runs that already checkpointed the old deletion step.
+    await step.run("null-start-email", () =>
+      finishWorkspaceDeparture(db, workspaceDeparture),
+    );
 
     return { outcome: "alumni", transitionRequestId };
   },
