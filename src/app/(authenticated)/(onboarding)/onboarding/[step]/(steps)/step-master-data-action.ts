@@ -7,6 +7,10 @@ import db from "@/db";
 import { user as userTable } from "@/db/schema/auth";
 import { actionClient } from "@/lib/action-client";
 import { track } from "@/lib/posthog-server";
+import {
+  getOnboardingPath,
+  getOnboardingProgress,
+} from "@/schema/onboarding-progress";
 import { stepMasterDataSchema } from "../onboarding-validation";
 
 export const completeOnboardingMasterDataStep = actionClient
@@ -40,5 +44,10 @@ export const completeOnboardingMasterDataStep = actionClient
       }),
     );
 
-    return { success: true };
+    return {
+      success: true,
+      nextPath: getOnboardingPath(
+        getOnboardingProgress({ ...user, ...parsedInput }),
+      ),
+    };
   });

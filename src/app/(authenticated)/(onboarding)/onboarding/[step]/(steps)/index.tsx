@@ -1,5 +1,6 @@
 import type { ComponentType } from "react";
 import type { User } from "@/db/schema/auth";
+import { ONBOARDING_STEPS } from "@/schema/onboarding-progress";
 import { StepEventEmail } from "./step-event-email";
 import { StepMasterData } from "./step-master-data";
 import { StepWelcome } from "./step-welcome";
@@ -10,11 +11,7 @@ export interface StepComponentProps {
 }
 
 // Central definition of all onboarding steps
-export const ONBOARDING_STEPS = {
-  WELCOME: "welcome",
-  MASTER_DATA: "my-profile",
-  EVENT_EMAIL: "event-invites",
-} as const;
+export { ONBOARDING_STEPS };
 
 export type OnboardingStep =
   (typeof ONBOARDING_STEPS)[keyof typeof ONBOARDING_STEPS];

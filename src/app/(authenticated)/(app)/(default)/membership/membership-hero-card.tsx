@@ -16,6 +16,7 @@ import {
 import type { MembershipNoticeType } from "./membership-notice-state";
 
 interface MembershipHeroCardProps {
+  confirmationRetry?: React.ReactNode;
   membershipState: StructuredMembershipState;
   legalMembershipStatus: LegalMembershipStatus | null;
   userStatus: UserStatus;
@@ -99,6 +100,7 @@ function getBadgeLabel(noticeType: MembershipNoticeType): string | null {
 }
 
 export function MembershipHeroCard({
+  confirmationRetry,
   membershipState,
   legalMembershipStatus,
   userStatus,
@@ -132,7 +134,13 @@ export function MembershipHeroCard({
     userStatus,
   );
 
-  const { headline, body } = getHeroContent(variant, firstName);
+  const retry = variant === "processing" ? confirmationRetry : null;
+  const { headline, body } = retry
+    ? {
+        headline: "Your membership confirmation is saved",
+        body: "Cockpit is waiting to process your signed confirmation. If the status stays the same, you can retry here.",
+      }
+    : getHeroContent(variant, firstName);
   const badgeLabel = getBadgeLabel(noticeType);
 
   return (
@@ -157,6 +165,7 @@ export function MembershipHeroCard({
             {body}
           </CardDescription>
         )}
+        {retry}
       </CardHeader>
     </Card>
   );

@@ -109,6 +109,9 @@ export const events = {
       transitionRequestId: string;
     }>(),
   }),
+  membershipTenureEnded: eventType("membership/tenure.ended", {
+    schema: staticSchema<{ userId: string; legalMembershipId: string }>(),
+  }),
   cancellationAcknowledged: eventType("membership/cancellation.acknowledged", {
     schema: staticSchema<{
       transitionRequestId: string;

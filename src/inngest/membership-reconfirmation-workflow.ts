@@ -1,6 +1,11 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import db from "@/db";
+import { lockMembershipUser } from "@/db/membership";
 import { createProposedPayment } from "@/db/membership-payments";
+import {
+  reconfirmationRunCanOwn,
+  releaseFailedReconfirmation,
+} from "@/db/reconfirmation-failures";
 import { user } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import MembershipAdmissionConfirmedEmail from "@/emails/membership/admission/membership-admission-confirmed";
@@ -12,6 +17,7 @@ import {
   downloadArchivedDocument,
 } from "@/lib/legal-documents/drive-archive";
 import { renderAdmissionConfirmationTemplate } from "@/lib/legal-documents/templates/admission-confirmation";
+import { isActiveCockpitStatus } from "@/lib/user-status";
 import { archiveMembershipApplicationPdf } from "./lib/archive-application-pdf";
 
 export const membershipReconfirmationWorkflow = inngest.createFunction(
@@ -19,14 +25,22 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     id: "membership-reconfirmation-workflow",
     name: "Membership Reconfirmation Workflow",
     triggers: [{ event: events.reconfirmationSubmitted }],
+    idempotency: "event.id",
+    onFailure: async ({ event, step }) => {
+      const { run_id: failedRunId, event: submission } = event.data;
+      const { userId, legalMembershipId } = submission.data;
+      await step.run("release-failed-reconfirmation", () =>
+        releaseFailedReconfirmation(userId, legalMembershipId, failedRunId),
+      );
+    },
     cancelOn: [
       {
-        event: events.cancellationRequested.name,
-        if: "async.data.userId == event.data.userId",
+        event: events.membershipTenureEnded.name,
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
     ],
   },
-  async ({ event, step }) => {
+  async ({ event, step, runId }) => {
     const { legalMembershipId } = event.data;
 
     // Step 1: Load subject user and legal membership data.
@@ -37,6 +51,7 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
           userId: true,
           activatedAt: true,
           status: true,
+          boardResolutionHash: true,
           importedPaidThroughAt: true,
         },
       });
@@ -44,6 +59,13 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
       if (!lm) {
         throw new Error(`Legal membership not found: ${legalMembershipId}`);
       }
+
+      if (
+        lm.status !== "processing" ||
+        lm.boardResolutionHash ||
+        lm.userId !== event.data.userId
+      )
+        return null;
 
       const application = await db.query.membershipApplication.findFirst({
         where: (ma, { eq: eqFn }) =>
@@ -87,6 +109,21 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         throw new Error(`User not found: ${lm.userId}`);
       }
 
+      const [claimed] = await db
+        .update(legalMembership)
+        .set({ inngestRunId: runId })
+        .where(
+          and(
+            eq(legalMembership.id, legalMembershipId),
+            eq(legalMembership.userId, lm.userId),
+            eq(legalMembership.status, "processing"),
+            isNull(legalMembership.boardResolutionHash),
+            reconfirmationRunCanOwn(lm.userId, legalMembershipId, runId),
+          ),
+        )
+        .returning({ id: legalMembership.id });
+      if (!claimed) return null;
+
       return {
         userId: lm.userId,
         activatedAt: (lm.activatedAt ?? new Date()).toISOString(),
@@ -110,6 +147,8 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         submittedAt: application.submittedAt.toISOString(),
       };
     });
+
+    if (!subjectData) return { outcome: "closed", legalMembershipId };
 
     const subjectName =
       subjectData.firstName || subjectData.lastName
@@ -159,26 +198,45 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     );
 
     // Step 3: Activate the legal membership and insert the payment row.
-    await step.run("activate-legal-membership", async () => {
-      await db.transaction(async (tx) => {
-        await tx
+    const activated = await step.run("activate-legal-membership", () =>
+      db.transaction(async (tx) => {
+        const person = await lockMembershipUser(tx, subjectData.userId);
+        if (!person || !isActiveCockpitStatus(person.status)) return false;
+        const [live] = await tx
           .update(legalMembership)
-          .set({ status: "active" })
-          .where(eq(legalMembership.id, legalMembershipId));
-
-        await tx
-          .update(user)
-          .set({ legalMembershipState: "active_member" })
-          .where(eq(user.id, subjectData.userId));
-
-        await tx
-          .update(user)
-          .set({ status: "member" })
+          .set({ status: "active", inngestRunId: runId })
           .where(
-            and(eq(user.id, subjectData.userId), eq(user.status, "onboarding")),
+            and(
+              eq(legalMembership.id, legalMembershipId),
+              eq(legalMembership.userId, person.id),
+              eq(legalMembership.status, "processing"),
+              reconfirmationRunCanOwn(person.id, legalMembershipId, runId),
+            ),
+          )
+          .returning({ id: legalMembership.id });
+        if (!live) {
+          const prior = await tx.query.legalMembership.findFirst({
+            where: eq(legalMembership.id, legalMembershipId),
+            columns: { status: true, inngestRunId: true },
+          });
+          return (
+            prior?.status === "active" &&
+            (prior.inngestRunId === null || prior.inngestRunId === runId)
           );
-      });
-    });
+        }
+        await tx
+          .update(user)
+          .set({
+            legalMembershipState: "active_member",
+            ...(person.status === "onboarding"
+              ? { status: "member" as const }
+              : {}),
+          })
+          .where(eq(user.id, person.id));
+        return true;
+      }),
+    );
+    if (activated === false) return { outcome: "closed", legalMembershipId };
 
     await step.sendEvent("user-status-changed", {
       name: events.cockpitUserUpdated.name,
