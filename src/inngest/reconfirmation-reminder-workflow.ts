@@ -1,4 +1,5 @@
 import db from "@/db";
+import { getReconfirmationDeliveryState } from "@/db/membership";
 import StartCockpitEnabledEmail from "@/emails/auth/start-cockpit-enabled";
 import MembershipApplicationReadyEmail from "@/emails/membership/admission/membership-application-ready";
 import { env } from "@/env";
@@ -48,27 +49,15 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
       timeoutDays: REMINDER_TOTAL_DAYS,
       remindEveryDays: REMINDER_INTERVAL_DAYS,
       send: async (index) => {
-        const lm = await db.query.legalMembership.findFirst({
-          where: (l, { and, eq }) =>
-            and(eq(l.id, legalMembershipId), eq(l.userId, userId)),
-          columns: { status: true, boardResolutionHash: true },
-          with: {
-            membershipApplication: {
-              columns: { status: true, subjectUserId: true },
-            },
-          },
-        });
-
-        if (
-          lm?.status === "processing" &&
-          !lm.boardResolutionHash &&
-          lm.membershipApplication?.status === "submitted" &&
-          lm.membershipApplication.subjectUserId === userId
-        ) {
+        const state = await getReconfirmationDeliveryState(
+          userId,
+          legalMembershipId,
+        );
+        if (state === "awaiting_dispatch") {
           await publishMembershipSubmission(legalMembershipId, userId, true);
           return;
         }
-        if (lm?.status !== "membership_reconfirmation_pending") return;
+        if (state !== "awaiting_signature") return;
 
         const u = await db.query.user.findFirst({
           where: (uu, { eq }) => eq(uu.id, userId),

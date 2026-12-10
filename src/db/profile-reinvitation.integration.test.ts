@@ -1327,6 +1327,19 @@ it("reinvites the same former profile through the admin action and welcome workf
       assert.deepEqual(removed, []);
       assert.equal((await profile(input.userId))?.email, input.companyEmail);
       addressOwner = candidate;
+      const conflictingOwner = await former("other-link-owner");
+      await db.insert(account).values({
+        id: uid("conflicting-link"),
+        userId: conflictingOwner.userId,
+        providerId: "google",
+        accountId: original,
+      });
+      await assert.rejects(
+        finishWorkspaceDeparture(db, departure, cleanup),
+        /Another Cockpit profile owns/,
+      );
+      assert.deepEqual(removed, []);
+      await db.delete(account).where(eq(account.id, uid("conflicting-link")));
       await finishWorkspaceDeparture(db, departure, cleanup);
       assert.deepEqual(removed, [original]);
     },
@@ -1347,11 +1360,15 @@ it("reinvites the same former profile through the admin action and welcome workf
       const reconfirm = load(
         "@/inngest/membership-reconfirmation-workflow",
       ).membershipReconfirmationWorkflow;
-      const checkpoint = (target: string) =>
+      const checkpoint = (target: string, period = term) =>
         reconfirm({
-          event: { data: { userId: input.userId, legalMembershipId: term } },
+          event: { data: { userId: input.userId, legalMembershipId: period } },
+          runId: uid("reconfirmation-run"),
           step: {
             run: async (id: string, fn: () => unknown) => {
+              if (id === "archive-admission-confirmation")
+                return { driveFileId: null };
+              if (id === "send-confirmation-email") return;
               if (id === target) return fn();
               if (id === "load-subject-data")
                 return {
@@ -1410,6 +1427,49 @@ it("reinvites the same former profile through the admin action and welcome workf
           .from(membershipPayments)
           .where(eq(membershipPayments.userId, input.userId)),
         [],
+      );
+      const otherRun = uid("different-processing-run");
+      await db.insert(legalMembership).values({
+        id: otherRun,
+        userId: input.userId,
+        status: "processing",
+        inngestRunId: uid("other-run"),
+      });
+      assert.deepEqual(
+        await checkpoint("activate-legal-membership", otherRun),
+        { outcome: "closed", legalMembershipId: otherRun },
+      );
+      assert.equal(
+        (await profile(input.userId))?.legalMembershipState,
+        "former_member",
+      );
+      await db
+        .update(legalMembership)
+        .set({ status: "cancelled", endedAt: new Date() })
+        .where(eq(legalMembership.id, otherRun));
+      const next = uid("later-active-tenure");
+      await db.insert(legalMembership).values({
+        id: next,
+        userId: input.userId,
+        status: "active",
+        inngestRunId: uid("reconfirmation-run"),
+      });
+      await db
+        .update(user)
+        .set({ legalMembershipState: "active_member" })
+        .where(eq(user.id, input.userId));
+      assert.deepEqual(await checkpoint("create-proposed-payment", next), {
+        outcome: "reconfirmed",
+        legalMembershipId: next,
+      });
+      assert.equal(
+        (
+          await db
+            .select()
+            .from(membershipPayments)
+            .where(eq(membershipPayments.userId, input.userId))
+        ).length,
+        1,
       );
     },
   );

@@ -2,6 +2,7 @@ import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import db from "@/db";
 import { account, user } from "@/db/schema/auth";
 import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
+import { profileReinvitation } from "@/db/schema/profile-reinvitation";
 
 type Store = Pick<typeof db, "query">;
 
@@ -74,10 +75,30 @@ export async function googleIdentityMatches(
     }))
   )
     return false;
-  if (!target?.googleWorkspaceSubject) return true; // An ordinary unlinked profile can sign in for the first time.
+  let expected = target?.googleWorkspaceSubject;
+  if (!expected) {
+    const reservations = await store.query.profileReinvitation.findMany({
+      columns: { userId: true, workspaceId: true },
+      where: or(
+        eq(profileReinvitation.workspaceId, subject),
+        userId ? eq(profileReinvitation.userId, userId) : undefined,
+      ),
+    });
+    if (
+      reservations.some(
+        (reservation) =>
+          reservation.userId !== target?.id ||
+          !reservation.workspaceId ||
+          reservation.workspaceId !== subject,
+      )
+    )
+      return false;
+    expected = reservations[0]?.workspaceId;
+  }
+  if (!expected) return true; // An ordinary unlinked profile can sign in for the first time.
   return (
-    target.googleWorkspaceSubject === subject &&
-    target.email !== null &&
+    expected === subject &&
+    target?.email != null &&
     (email === undefined || target.email.toLowerCase() === email.toLowerCase())
   );
 }

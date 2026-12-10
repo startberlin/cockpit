@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { eq, inArray, or } from "drizzle-orm";
+import { createElement, type ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { User } from "@/db/schema/auth";
 import {
   connectionString,
@@ -25,7 +27,7 @@ test("admission and effective departure share the current tenure", {
   skip: !connectionString,
   timeout: 30000,
 }, async (t) => {
-  const { db, session, load, messages } = setupMembershipTest(t);
+  const { db, session, load, messages, stubs } = setupMembershipTest(t);
   const {
     user,
     userAccessGrant,
@@ -523,6 +525,146 @@ test("admission and effective departure share the current tenure", {
         Array(2).fill(`membership-submission-${id}`),
       );
       assert.equal((await tenure(id))?.status, "processing");
+    },
+  );
+  await t.test(
+    "after the 90-day reminders expire a signed confirmation can be retried from a fresh My membership page",
+    async () => {
+      const subject = await person("supporting_alumni");
+      const id = await approvedAdmission(subject);
+      const started = new Date(Date.now() - 100 * 86400000);
+      await db
+        .update(legalMembership)
+        .set({
+          startedAt: started,
+          status: "membership_reconfirmation_pending",
+          boardResolutionHash: null,
+          boardVotes: null,
+        })
+        .where(eq(legalMembership.id, id));
+      // A newer historical record must not hide this older live tenure on reload.
+      await db.insert(legalMembership).values({
+        id: newId("legalMembership"),
+        userId: subject.id,
+        status: "manual_followup",
+      });
+      session.user = subject;
+      const waits: string[] = [];
+      assert.equal(
+        await reconfirmationReminder({
+          event: {
+            name: events.reconfirmationPending.name,
+            data: { userId: subject.id, legalMembershipId: id },
+          },
+          runId: "expired-reconfirmation-reminders",
+          step: {
+            ...step,
+            waitForEvent: async (name) => {
+              waits.push(name);
+              return null;
+            },
+          },
+        }),
+        null,
+      );
+      assert.equal(waits.at(-1), "wait-reconfirmation-84d");
+      assert.equal(waits.length, 13);
+      const sendsBefore = deliveredSubmissions.length;
+      onSubmitEvent = async () => {
+        throw new Error("Uncertain late submission");
+      };
+      try {
+        assert.match(
+          (await submit({ legalMembershipId: id })).validationErrors
+            ?.legalMembershipId?._errors?.[0] ?? "",
+          /signed application is saved/,
+        );
+      } finally {
+        onSubmitEvent = undefined;
+      }
+      const signed = () =>
+        db.query.membershipApplication.findFirst({
+          where: eq(membershipApplication.legalMembershipId, id),
+        });
+      const signature = await signed();
+      assert.equal(signature?.status, "submitted");
+
+      const nav = load("next/navigation");
+      stubs["next/navigation"] = {
+        ...nav,
+        useRouter: () => ({ refresh() {} }),
+      };
+      // Run the real action passed to the button without mounting a browser router.
+      stubs["next-safe-action/hooks"] = {
+        useAction: (action: typeof submit) => ({
+          isPending: false,
+          execute: action,
+        }),
+      };
+      const membership = `${actions}/membership`;
+      const reviewPage = load(`${membership}/application/[step]/page`).default;
+      await assert.rejects(
+        reviewPage({ params: Promise.resolve({ step: "review" }) }),
+        /NEXT_REDIRECT/,
+      );
+      const home = load(`${membership}/page`).default;
+      const { QueryClient, QueryClientProvider } = load(
+        "@tanstack/react-query",
+      ) as typeof import("@tanstack/react-query");
+      async function reloadHero() {
+        const page = await home();
+        const content = await page.type(page.props);
+        const hero = content.props.children[0].props.children[0];
+        assert.equal(hero.props.legalMembershipStatus, "processing");
+        return hero as ReactElement<{
+          confirmationRetry?: ReactElement<{ legalMembershipId: string }>;
+        }>;
+      }
+
+      session.impersonatedBy = officer.id;
+      assert.ok(!(await reloadHero()).props.confirmationRetry);
+      session.impersonatedBy = null;
+      const hero = await reloadHero();
+      const html = renderToStaticMarkup(
+        createElement(QueryClientProvider, { client: new QueryClient() }, hero),
+      );
+      assert.match(html, /Your membership confirmation is saved/);
+      assert.match(html, />Retry confirmation</);
+      const button = hero.props.confirmationRetry;
+      assert.ok(button && typeof button.type === "function");
+      const component = button.type as (props: {
+        legalMembershipId: string;
+      }) => ReactElement<{ onClick: () => ReturnType<typeof submit> }>;
+      assert.ok((await component(button.props).props.onClick()).data?.success);
+      assert.deepEqual(
+        deliveredSubmissions.slice(sendsBefore),
+        Array(2).fill(`membership-submission-${id}`),
+      );
+      assert.deepEqual(await signed(), signature);
+      const reconfirm = handler("membership-reconfirmation-workflow");
+      const event = {
+        name: events.reconfirmationSubmitted.name,
+        data: { userId: subject.id, legalMembershipId: id },
+      };
+      await reconfirm({
+        event,
+        runId: "late-worker",
+        step: {
+          ...step,
+          run: async (name, work) => {
+            if (name === "archive-membership-application") {
+              assert.equal((await tenure(id))?.inngestRunId, "late-worker");
+              assert.ok(!(await reloadHero()).props.confirmationRetry);
+              assert.deepEqual(
+                await reconfirm({ event, runId: "duplicate-worker", step }),
+                { outcome: "closed", legalMembershipId: id },
+              );
+            }
+            return step.run(name, work);
+          },
+        },
+      });
+      assert.equal((await tenure(id))?.status, "active");
     },
   );
 });

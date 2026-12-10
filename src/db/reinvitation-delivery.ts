@@ -7,6 +7,7 @@ import { user } from "@/db/schema/auth";
 import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
 import { profileReinvitation as invitation } from "@/db/schema/profile-reinvitation";
 import { writeAuditLog } from "@/lib/audit-log";
+import { googleIdentityMatches } from "@/lib/google-workspace/identity";
 import type { WelcomeProfile } from "@/lib/google-workspace/welcome";
 
 type Database = typeof db;
@@ -28,7 +29,8 @@ async function currentDelivery(tx: Tx, event: InvitationEvent) {
   if (
     !current?.workspaceId ||
     profile?.status !== "supporting_alumni" ||
-    profile.googleWorkspaceSubject !== current.workspaceId ||
+    (profile.googleWorkspaceSubject !== null &&
+      profile.googleWorkspaceSubject !== current.workspaceId) ||
     current.companyEmail !== profile.email ||
     current.personalEmail !== profile.personalEmail
   )
@@ -51,6 +53,7 @@ async function currentDelivery(tx: Tx, event: InvitationEvent) {
   return {
     ...current,
     workspaceId: current.workspaceId,
+    needsSubjectBinding: profile.googleWorkspaceSubject === null,
     firstName: profile.firstName,
     lastName: profile.lastName,
     batchNumber: profile.batchNumber,
@@ -106,6 +109,24 @@ export async function deliverInvitationMessage(
       )) !== current.workspaceId
     )
       throw new Error("The invitation's Google account is unavailable.");
+    if (current.needsSubjectBinding) {
+      // Resume an already prepared welcome from before the durable subject column.
+      if (
+        !(await googleIdentityMatches(
+          current.userId,
+          current.workspaceId,
+          current.companyEmail,
+          tx,
+        ))
+      )
+        throw new NonRetriableError(
+          "The Workspace identity belongs to a different profile.",
+        );
+      await tx
+        .update(user)
+        .set({ googleWorkspaceSubject: current.workspaceId })
+        .where(eq(user.id, current.userId));
+    }
     const password =
       kind === "signin" ? await providers.password(current.workspaceId) : null;
     await tx
