@@ -1,18 +1,43 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
 import db from "@/db";
 import {
   prepareReinvitation,
   ReinvitationConflict,
   reserveReinvitation,
 } from "@/db/profile-reinvitation";
+import { recheckWorkspaceDeparture } from "@/db/workspace-offboarding";
+import { env } from "@/env";
 import { actionClient } from "@/lib/action-client";
 import { getWorkspaceUser } from "@/lib/google-workspace/directory";
 import { provisionInvitationAccount } from "@/lib/google-workspace/welcome";
 import { events, inngest } from "@/lib/inngest";
 import { can } from "@/lib/permissions/server";
 import { reinviteProfileSchema } from "@/lib/profile-reinvitation";
+
+export const recheckWorkspaceReviewAction = actionClient
+  .inputSchema(
+    z.object({ userId: z.string().min(1), requestId: z.string().min(1) }),
+  )
+  .action(async ({ parsedInput, ctx }) => {
+    if (!(await can("user.reinvite", { id: parsedInput.userId })))
+      throw new Error("Not authorized.");
+    if (env.DISABLE_GOOGLE_WORKSPACE)
+      return {
+        error: "A live Directory check is required to resolve this review.",
+      };
+    const result = await recheckWorkspaceDeparture(
+      db,
+      parsedInput.userId,
+      parsedInput.requestId,
+      ctx.user,
+      getWorkspaceUser,
+    );
+    revalidatePath(`/admin/people/${parsedInput.userId}`);
+    return result;
+  });
 
 export const reinviteProfileAction = actionClient
   .inputSchema(reinviteProfileSchema)
@@ -26,7 +51,7 @@ export const reinviteProfileAction = actionClient
         db,
         parsedInput,
         invitationId,
-        ctx.user.id,
+        ctx.user,
         {
           exists: async (key) => (await getWorkspaceUser(key)) !== null,
           provision: provisionInvitationAccount,

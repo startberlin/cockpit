@@ -312,17 +312,21 @@ export async function getPaymentStats(): Promise<PaymentStats> {
   };
 }
 
-export async function getMembersNeedingProposal(): Promise<
-  Array<{
-    id: string;
-    gocardlessMandateId: string;
-    lastActivationDate: string | null;
-    batchStartDate: string | null;
-    returnAdmissionDate: string | null;
-  }>
-> {
+type ProposalCandidate = {
+  id: string;
+  gocardlessMandateId: string;
+  lastActivationDate: string | null;
+  batchStartDate: string | null;
+  returnAdmissionDate: string | null;
+};
+
+export async function getMembersNeedingProposal(
+  store: Pick<typeof db, "select"> = db,
+  selectedIds?: string[],
+): Promise<ProposalCandidate[]> {
   const today = new Date().toISOString().slice(0, 10);
-  return db
+  const restoredProfile = sql`EXISTS (SELECT 1 FROM audit_log receipt WHERE receipt.subject_id = ${user.id} AND receipt.event_type IN ('user.workspace_access_restored', 'user.reinvited'))`;
+  return store
     .select({
       id: user.id,
       gocardlessMandateId: user.gocardlessMandateId,
@@ -341,7 +345,9 @@ export async function getMembersNeedingProposal(): Promise<
         SELECT coalesce(current_term.activated_at, current_term.started_at)::date::text
         FROM legal_membership current_term
         WHERE current_term.user_id = ${user.id} AND current_term.status = 'active'
-          AND (EXISTS (SELECT 1 FROM legal_membership old_term
+          AND current_term.ended_at IS NULL
+          AND (${restoredProfile}
+            OR EXISTS (SELECT 1 FROM legal_membership old_term
             WHERE old_term.user_id = current_term.user_id AND old_term.status = 'cancelled'
               AND old_term.started_at <= current_term.started_at)
             OR EXISTS (SELECT 1 FROM membership_transition_request departure
@@ -354,6 +360,8 @@ export async function getMembersNeedingProposal(): Promise<
     .leftJoin(batch, eq(batch.number, user.batchNumber))
     .where(
       and(
+        selectedIds ? inArray(user.id, selectedIds) : undefined,
+        sql`(NOT ${restoredProfile} OR EXISTS (SELECT 1 FROM legal_membership active_term WHERE active_term.user_id = ${user.id} AND active_term.status = 'active' AND active_term.ended_at IS NULL))`,
         inArray(user.status, ["member", "supporting_alumni"]),
         eq(user.legalMembershipState, "active_member"),
         isNotNull(user.gocardlessMandateId),
@@ -371,15 +379,7 @@ export async function getMembersNeedingProposal(): Promise<
           AND mp.status IN ('proposed', 'pending', 'submitted')
         )`,
       ),
-    ) as Promise<
-    Array<{
-      id: string;
-      gocardlessMandateId: string;
-      lastActivationDate: string | null;
-      batchStartDate: string | null;
-      returnAdmissionDate: string | null;
-    }>
-  >;
+    ) as Promise<ProposalCandidate[]>;
 }
 
 export async function getNextPaymentDueDate(
@@ -445,68 +445,57 @@ export async function batchCreateProposedPayments(
 ): Promise<number> {
   if (members.length === 0) return 0;
 
-  const today = new Date().toISOString().slice(0, 10);
-  const rows = members.map((m) => {
-    let activationDate: string;
-    if (m.lastActivationDate) {
-      const d = new Date(m.lastActivationDate);
-      d.setFullYear(d.getFullYear() + 1);
-      activationDate = d.toISOString().slice(0, 10);
-    } else if (m.batchStartDate) {
-      // First proposal for a member finishing onboarding. Anchor their payment
-      // cycle to the date they joined START Berlin (their batch start date) so
-      // everyone in the same batch shares one payment cycle. The first fee
-      // covers their first year (batch start → +1 year). Onboarding completes
-      // after the batch has already started, so this date is normally in the
-      // past — which is intended: the proposal is immediately due and collected
-      // once the member's mandate is set up, rather than being anchored to the
-      // arbitrary day they legally became a member. Renewals then fall on the
-      // batch anniversary (lastActivationDate + 1 year).
-      activationDate = m.batchStartDate;
-    } else {
-      activationDate = today;
-    }
-    return {
-      id: newId("membershipPaymentCycle"),
-      userId: m.id,
-      activationDate:
-        m.returnAdmissionDate && m.returnAdmissionDate > activationDate
-          ? m.returnAdmissionDate
-          : activationDate,
-      status: "proposed" as const,
-      amount: 4000,
-    };
-  });
-
-  // An old cron selection must not enqueue a proposal after an offboarding
-  // or against a newly established mandate on the same Cockpit profile.
+  // Re-read coverage and the admission anchor while the selected profiles are
+  // locked. A delayed or concurrent run must not recreate a now-settled proposal.
   const selectedMandates = new Map(
     members.map((member) => [member.id, member.gocardlessMandateId]),
   );
+  const ids = [...selectedMandates.keys()];
   return db.transaction(async (tx) => {
-    const current = await tx
-      .select({ id: user.id, mandate: user.gocardlessMandateId })
+    await tx
+      .select({ id: user.id })
       .from(user)
-      .where(
-        and(
-          inArray(user.id, [...selectedMandates.keys()]),
-          inArray(user.status, ["member", "supporting_alumni"]),
-          eq(user.legalMembershipState, "active_member"),
-        ),
-      )
+      .where(inArray(user.id, ids))
       .orderBy(user.id)
       .for("update");
-    const eligible = new Set(
-      current
-        .filter(
-          (person) =>
-            person.mandate &&
-            person.mandate === selectedMandates.get(person.id),
-        )
-        .map((person) => person.id),
+    const eligible = (await getMembersNeedingProposal(tx, ids)).filter(
+      (member) =>
+        member.gocardlessMandateId === selectedMandates.get(member.id),
     );
-    const due = rows.filter((row) => eligible.has(row.userId));
-    if (!due.length) return 0;
+    if (!eligible.length) return 0;
+    const today = new Date().toISOString().slice(0, 10);
+    const due = eligible.map((m) => {
+      let activationDate: string;
+      if (m.lastActivationDate) {
+        const d = new Date(m.lastActivationDate);
+        d.setFullYear(d.getFullYear() + 1);
+        activationDate = d.toISOString().slice(0, 10);
+      } else if (m.batchStartDate) {
+        // First proposal for a member finishing onboarding. Anchor their payment
+        // cycle to the date they joined START Berlin (their batch start date) so
+        // everyone in the same batch shares one payment cycle. The first fee
+        // covers their first year (batch start → +1 year). Onboarding completes
+        // after the batch has already started, so this date is normally in the
+        // past — which is intended: the proposal is immediately due and collected
+        // once the member's mandate is set up, rather than being anchored to the
+        // arbitrary day they legally became a member. Renewals then fall on the
+        // batch anniversary (lastActivationDate + 1 year).
+        activationDate = m.batchStartDate;
+      } else {
+        activationDate = today;
+      }
+      return {
+        id: newId("membershipPaymentCycle"),
+        userId: m.id,
+        activationDate:
+          m.returnAdmissionDate && m.returnAdmissionDate > activationDate
+            ? m.returnAdmissionDate
+            : activationDate,
+        status: "proposed" as const,
+        amount: 4000,
+      };
+    });
+
     const inserted = await tx
       .insert(membershipPayments)
       .values(due)

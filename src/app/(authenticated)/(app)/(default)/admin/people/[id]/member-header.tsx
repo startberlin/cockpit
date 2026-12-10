@@ -52,6 +52,7 @@ export async function MemberHeader({
         userId,
         name: `${user.firstName} ${user.lastName}`,
         departureId: departure.departureId,
+        workspaceReviewId: departure.workspaceReviewId,
         companyEmail:
           pending?.companyEmail ??
           user.email ??

@@ -15,6 +15,7 @@ import { membershipTransitionRequest } from "@/db/schema/membership-transition-r
 import {
   finishWorkspaceDeparture,
   lockOpenDeparture,
+  runWorkspaceDepartureStep,
   suspendDepartingAccount,
 } from "@/db/workspace-offboarding";
 import MembershipCancelledEmail from "@/emails/membership/cancellation/membership-cancelled";
@@ -30,7 +31,7 @@ import { sendEmail } from "@/lib/email";
 import { cancelMembershipMandate } from "@/lib/gocardless/membership-cancellation";
 import {
   deleteWorkspaceUser,
-  getWorkspaceUser,
+  lookupDepartingWorkspaceUser,
   suspendWorkspaceUser,
 } from "@/lib/google-workspace/directory";
 import { events, inngest } from "@/lib/inngest";
@@ -475,11 +476,18 @@ export const membershipTransitionWorkflow = inngest.createFunction(
     };
     const suspended = workspaceDeparture.startEmail
       ? await step.run("suspend-google-account", () =>
-          suspendDepartingAccount(
+          runWorkspaceDepartureStep(
             db,
             workspaceDeparture,
-            getWorkspaceUser,
-            suspendWorkspaceUser,
+            "suspension",
+            null,
+            () =>
+              suspendDepartingAccount(
+                db,
+                workspaceDeparture,
+                lookupDepartingWorkspaceUser,
+                suspendWorkspaceUser,
+              ),
           ),
         )
       : null;
@@ -673,6 +681,10 @@ export const membershipTransitionWorkflow = inngest.createFunction(
             zip: null,
             country: null,
             birthDate: null,
+            image: null,
+            eventInviteEmail: null,
+            eventEmailPreference: null,
+            dataLastConfirmedAt: null,
             department: null,
             memberSinceDate: null,
           })
@@ -686,17 +698,36 @@ export const membershipTransitionWorkflow = inngest.createFunction(
     });
 
     // Step 13: Wait 7 days before hard-deleting workspace account.
+    if (suspended?.status === "manual_review")
+      return {
+        outcome: workspaceDeparture.status,
+        transitionRequestId,
+        workspaceCleanup: "manual_review",
+      };
     await step.sleep("wait-7d-before-deletion", "7d");
 
     // Step 14: Hard-delete Google Workspace account.
     if (workspaceDeparture.startEmail) {
-      await step.run("hard-delete-google-account", () =>
-        finishWorkspaceDeparture(db, workspaceDeparture, {
-          workspaceId: suspended?.workspaceId,
-          lookup: getWorkspaceUser,
-          remove: deleteWorkspaceUser,
-        }),
+      const cleanup = await step.run("hard-delete-google-account", () =>
+        runWorkspaceDepartureStep(
+          db,
+          workspaceDeparture,
+          "deletion",
+          suspended?.workspaceId,
+          () =>
+            finishWorkspaceDeparture(db, workspaceDeparture, {
+              workspaceId: suspended?.workspaceId,
+              lookup: lookupDepartingWorkspaceUser,
+              remove: deleteWorkspaceUser,
+            }),
+        ),
       );
+      if (cleanup?.status === "manual_review")
+        return {
+          outcome: workspaceDeparture.status,
+          transitionRequestId,
+          workspaceCleanup: "manual_review",
+        };
     }
 
     // Also finishes runs that already checkpointed the old deletion step.

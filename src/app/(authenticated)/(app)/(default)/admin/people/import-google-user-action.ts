@@ -4,6 +4,7 @@ import { after } from "next/server";
 import db from "@/db";
 import {
   findReservedAddress,
+  findWorkspaceReviewAtAddress,
   lockInvitationAddresses,
 } from "@/db/profile-contact";
 import { user as userTable } from "@/db/schema/auth";
@@ -88,6 +89,12 @@ export const importGoogleWorkspaceUserAction = actionClient
       throw new Error("The selected Google Workspace user no longer exists.");
     }
 
+    if (
+      await findWorkspaceReviewAtAddress(db, [
+        workspaceUser.primaryEmail.toLowerCase(),
+      ])
+    )
+      throw new Error("This Workspace address is held for offboarding review.");
     if (workspaceUser.suspended) {
       throw new Error("Suspended Google Workspace users cannot be imported.");
     }

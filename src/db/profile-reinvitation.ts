@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type db from "@/db";
 import { readUserAuthority } from "@/db/authority";
 import { hasInFlightPayment } from "@/db/membership-payments";
@@ -40,7 +40,7 @@ export async function getReinvitationEligibility(
   email: string | null,
   phase: "prepare" | "deliver",
 ) {
-  const [open, lastDeparture, tenure, openPayment] = await Promise.all([
+  const [open, lastDeparture, tenure, openPayment, review] = await Promise.all([
     store.query.membershipTransitionRequest.findFirst({
       columns: { id: true },
       where: and(
@@ -67,9 +67,19 @@ export async function getReinvitationEligibility(
         ),
       }),
     phase === "prepare" && hasInFlightPayment(userId, store),
+    store.query.membershipTransitionRequest.findFirst({
+      columns: { id: true, workspaceReview: true, status: true },
+      where: and(
+        eq(transition.userId, userId),
+        isNotNull(transition.workspaceReview),
+      ),
+      orderBy: desc(transition.requestedAt),
+    }),
   ]);
   let blocked: string | null = null;
-  if (open || (lastDeparture && email))
+  if (review?.workspaceReview)
+    blocked = `Google Workspace needs manual review for ${review.workspaceReview.startEmail}. ${review.workspaceReview.reason}`;
+  else if (open || (lastDeparture && email))
     blocked =
       "Wait for offboarding to finish, including the scheduled Workspace deletion.";
   else if (tenure)
@@ -77,7 +87,12 @@ export async function getReinvitationEligibility(
   else if (openPayment)
     blocked =
       "Finance needs to resolve an open payment from the previous membership in Payments before this profile can be reinvited.";
-  return { departureId: lastDeparture ? lastDeparture.id : null, blocked };
+  return {
+    departureId: lastDeparture ? lastDeparture.id : null,
+    blocked,
+    workspaceReviewId:
+      !open && review?.status === "executed" ? review.id : null,
+  };
 }
 
 export async function otherProfileUsesAddress(
@@ -189,7 +204,7 @@ export async function prepareReinvitation(
   store: Database,
   input: ReinviteProfileInput,
   invitationId: string,
-  actorId: string,
+  administrator: { id: string; name: string },
   workspace: {
     exists: (key: string) => Promise<boolean>;
     provision: (profile: WelcomeProfile, id: string) => Promise<string>;
@@ -200,7 +215,7 @@ export async function prepareReinvitation(
     await lockInvitationAddresses(tx, addresses);
     const profile = await lockProfile(tx, input.userId);
     const [actor, target] = await Promise.all([
-      readUserAuthority(actorId, tx),
+      readUserAuthority(administrator.id, tx),
       readUserAuthority(profile.id, tx),
     ]);
     if (
@@ -351,6 +366,18 @@ export async function prepareReinvitation(
       .update(invitation)
       .set({ workspaceId, stage: "ready" })
       .where(eq(invitation.id, invitationId));
+    // This receipt also anchors billing if the board admits the person before
+    // the queued welcome messages have finished. Failed reservations do not qualify.
+    await writeAuditLog(
+      {
+        category: "user",
+        eventType: "user.workspace_access_restored",
+        actor: administrator,
+        subject: { id: profile.id, name: profile.name },
+        metadata: { invitationId, targetStatus: "supporting_alumni" },
+      },
+      tx,
+    );
     return { error: null };
   });
 }

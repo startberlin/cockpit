@@ -1,6 +1,7 @@
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import db from "@/db";
 import { user } from "@/db/schema/auth";
+import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
 import { profileReinvitation as invitation } from "@/db/schema/profile-reinvitation";
 import { InvitationContactError } from "@/lib/invitation-contact-error";
 
@@ -32,21 +33,41 @@ export async function lockInvitationAddresses(tx: Tx, addresses: string[]) {
     );
 }
 
-export function findReservedAddress(
+export function findWorkspaceReviewAtAddress(
+  store: Pick<typeof db, "query">,
+  addresses: string[],
+) {
+  return store.query.membershipTransitionRequest.findFirst({
+    columns: { id: true },
+    where: and(
+      isNotNull(transition.workspaceReview),
+      inArray(
+        sql`lower(${transition.workspaceReview}->>'startEmail')`,
+        addresses,
+      ),
+    ),
+  });
+}
+
+export async function findReservedAddress(
   tx: Tx,
   addresses: string[],
   exceptUserId?: string,
 ) {
-  return tx.query.profileReinvitation.findFirst({
-    columns: { id: true },
-    where: and(
-      exceptUserId ? ne(invitation.userId, exceptUserId) : undefined,
-      or(
-        inArray(invitation.companyEmail, addresses),
-        inArray(invitation.personalEmail, addresses),
+  const [reservation, review] = await Promise.all([
+    tx.query.profileReinvitation.findFirst({
+      columns: { id: true },
+      where: and(
+        exceptUserId ? ne(invitation.userId, exceptUserId) : undefined,
+        or(
+          inArray(invitation.companyEmail, addresses),
+          inArray(invitation.personalEmail, addresses),
+        ),
       ),
-    ),
-  });
+    }),
+    findWorkspaceReviewAtAddress(tx, addresses),
+  ]);
+  return reservation ?? review;
 }
 
 // Keep recipient changes, including self-service onboarding, serialized with

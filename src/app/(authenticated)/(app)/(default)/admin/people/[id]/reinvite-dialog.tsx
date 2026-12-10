@@ -4,6 +4,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useHookFormAction } from "@next-safe-action/adapter-react-hook-form/hooks";
 import { Info, TriangleAlert } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { useAction } from "next-safe-action/hooks";
 import { useState } from "react";
 import { Controller } from "react-hook-form";
 import { toast } from "sonner";
@@ -25,12 +26,16 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { reinviteProfileSchema } from "@/lib/profile-reinvitation";
-import { reinviteProfileAction } from "./reinvite-action";
+import {
+  recheckWorkspaceReviewAction,
+  reinviteProfileAction,
+} from "./reinvite-action";
 
 export interface ReinvitationDetails {
   userId: string;
   name: string;
   departureId: string | null;
+  workspaceReviewId: string | null;
   personalEmail: string;
   companyEmail: string;
   pending: boolean;
@@ -46,6 +51,22 @@ export function ReinviteDialog({
 }) {
   const router = useRouter();
   const [problem, setProblem] = useState<string | null>(null);
+  const recheck = useAction(recheckWorkspaceReviewAction, {
+    onSuccess: ({ data }) => {
+      if (data?.error) {
+        setProblem(data.error);
+        return;
+      }
+      toast.success("Workspace review resolved.");
+      close();
+      router.refresh();
+    },
+    onError: ({ error }) =>
+      setProblem(
+        error.serverError ??
+          "Google Directory could not confirm the account. The review remains open.",
+      ),
+  });
   const { form, handleSubmitWithAction, action } = useHookFormAction(
     reinviteProfileAction,
     zodResolver(reinviteProfileSchema),
@@ -81,19 +102,54 @@ export function ReinviteDialog({
   return (
     <DialogContent>
       <DialogHeader>
-        <DialogTitle>Reinvite {details.name}</DialogTitle>
+        <DialogTitle>
+          {details.workspaceReviewId
+            ? `Review Workspace offboarding for ${details.name}`
+            : `Reinvite ${details.name}`}
+        </DialogTitle>
         <DialogDescription>
-          This restores Cockpit access as Supporting Alumni and keeps the
-          original batch and membership history. Previous roles and mandate
-          details are cleared. The board decides on admission separately, and
-          the member sets up a new mandate after admission.
+          {details.workspaceReviewId ? (
+            "Membership offboarding is complete. Check Directory after reconciling the original START address and any linked Google accounts."
+          ) : (
+            <>
+              This restores Cockpit access as Supporting Alumni and keeps the
+              original batch and membership history. Previous roles and mandate
+              details are cleared. The board decides on admission separately,
+              and the member sets up a new mandate after admission.
+            </>
+          )}
         </DialogDescription>
       </DialogHeader>
       {details.blocked ? (
-        <Alert role="status">
-          <Info />
-          <AlertDescription>{details.blocked}</AlertDescription>
-        </Alert>
+        <>
+          <Alert role="status">
+            <Info />
+            <AlertDescription>{details.blocked}</AlertDescription>
+          </Alert>
+          {problem && (
+            <Alert variant="destructive">
+              <TriangleAlert />
+              <AlertDescription>{problem}</AlertDescription>
+            </Alert>
+          )}
+          {details.workspaceReviewId && (
+            <DialogFooter>
+              <Button
+                type="button"
+                disabled={recheck.isPending}
+                onClick={() => {
+                  if (details.workspaceReviewId)
+                    recheck.execute({
+                      userId: details.userId,
+                      requestId: details.workspaceReviewId,
+                    });
+                }}
+              >
+                Check Workspace again
+              </Button>
+            </DialogFooter>
+          )}
+        </>
       ) : (
         <form className="space-y-6" onSubmit={handleSubmitWithAction}>
           <FieldGroup>

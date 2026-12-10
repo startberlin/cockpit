@@ -1,6 +1,8 @@
 import "server-only";
 
 import { type admin_directory_v1, Common, google } from "googleapis";
+import db from "@/db";
+import { findWorkspaceReviewAtAddress } from "@/db/profile-contact";
 import { env } from "@/env";
 import { createGoogleAuth } from "@/lib/google-auth";
 
@@ -81,6 +83,13 @@ export async function getWorkspaceUser(
 
     throw error;
   }
+}
+
+// A disabled provider cannot establish that the account is absent.
+export async function lookupDepartingWorkspaceUser(userKey: string) {
+  if (env.DISABLE_GOOGLE_WORKSPACE)
+    throw new Error("Workspace verification is disabled.");
+  return getWorkspaceUser(userKey);
 }
 
 export interface WorkspaceUsersPage {
@@ -241,6 +250,7 @@ export async function addGroupMember(
     return;
   }
 
+  if (await findWorkspaceReviewAtAddress(db, [userEmail.toLowerCase()])) return;
   const admin = getGroupClient();
 
   try {
@@ -271,6 +281,7 @@ export async function removeGroupMember(
     return;
   }
 
+  if (await findWorkspaceReviewAtAddress(db, [userEmail.toLowerCase()])) return;
   const admin = getGroupClient();
 
   try {

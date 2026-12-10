@@ -61,9 +61,11 @@ export function MemberHeaderMenu({
           {reinvitation && (
             <DropdownMenuItem onSelect={() => setReinviteOpen(true)}>
               <MailPlus />
-              {reinvitation.pending
-                ? "View invitation"
-                : "Reinvite as Supporting Alumni"}
+              {reinvitation.workspaceReviewId
+                ? "Review Workspace offboarding"
+                : reinvitation.pending
+                  ? "View invitation"
+                  : "Reinvite as Supporting Alumni"}
             </DropdownMenuItem>
           )}
           {canImpersonate && (

@@ -61,6 +61,8 @@ it("reinvites the same former profile through the admin action and welcome workf
   const groupEvents: Array<{ name: string; data: unknown }> = [];
   const messages: Array<{ to: string; subject: string }> = [];
   const rotations: string[] = [];
+  const cancelledMandates: string[] = [];
+  const workspaceMutations: string[] = [];
   let queueFails = false;
   let insertResponseLost = false;
   let emailFailure: "throttle" | "uncertain" | null = null;
@@ -152,12 +154,23 @@ it("reinvites the same former profile through the admin action and welcome workf
     "@/db": { __esModule: true, default: db },
     "@/db/user": { getCurrentUser: actor },
     "@/lib/auth": { auth: {} },
-    "@/lib/gocardless/membership-cancellation": {},
+    "@/lib/gocardless/membership-cancellation": {
+      cancelMembershipMandate: async (id: string) => {
+        cancelledMandates.push(id);
+      },
+    },
     "@/lib/legal-documents/drive-archive": {},
     "@/lib/google-workspace/directory": {
       getDirectoryClient: () => ({ users }),
+      suspendWorkspaceUser: async (id: string) => {
+        workspaceMutations.push(`suspend ${id}`);
+      },
+      deleteWorkspaceUser: async (id: string) => {
+        workspaceMutations.push(`delete ${id}`);
+      },
       findWorkspaceUserByEmail: async (email: string) => lookup(email) ?? null,
       getWorkspaceUser: async (key: string) => lookup(key) ?? null,
+      lookupDepartingWorkspaceUser: async (key: string) => lookup(key) ?? null,
     },
     "@/lib/email": {
       sendEmail: async (mail: { to: string; subject: string }) => {
@@ -514,7 +527,11 @@ it("reinvites the same former profile through the admin action and welcome workf
         (await db.select().from(auditLog).where(eq(auditLog.subjectId, userId)))
           .map((a) => a.eventType)
           .sort(),
-        ["user.reinvitation_requested", "user.reinvited"],
+        [
+          "user.reinvitation_requested",
+          "user.reinvited",
+          "user.workspace_access_restored",
+        ],
       );
     },
   );
@@ -1470,6 +1487,430 @@ it("reinvites the same former profile through the admin action and welcome workf
             .where(eq(membershipPayments.userId, input.userId))
         ).length,
         1,
+      );
+    },
+  );
+
+  for (const exitType of ["cancellation", "alumni_request"] as const) {
+    await t.test(
+      `${exitType} finishes offboarding an unlinked legacy profile while Workspace is under manual review`,
+      async () => {
+        const wasAlumniRequest = exitType === "alumni_request";
+        const outcome = wasAlumniRequest ? "alumni" : "cancelled";
+        const mandate = uid(`legacy-mandate-${exitType}`);
+        const input = await former(`legacy-exit-${exitType}`, {
+          status: wasAlumniRequest ? "supporting_alumni" : "member",
+          legalMembershipState: "active_member",
+          phone: "+4915100000000",
+          birthDate: "2000-01-01",
+          street: "Fixture street",
+          city: "Fixture City",
+          eventInviteEmail: `${uid(`event-${exitType}`)}@example.invalid`,
+          eventEmailPreference: "custom",
+          gocardlessMandateId: mandate,
+          gocardlessCustomerId: uid(`customer-${exitType}`),
+        });
+        const { userId, companyEmail, personalEmail } = input;
+        await db
+          .update(user)
+          .set({ email: companyEmail, personalEmail })
+          .where(eq(user.id, userId));
+        const requestId = uid(`review-request-${exitType}`);
+        await db.insert(legalMembership).values({
+          id: uid(`review-tenure-${exitType}`),
+          userId,
+          status: "active",
+        });
+        await db
+          .insert(membershipTransitionRequest)
+          .values({ id: requestId, userId, type: exitType, status: "pending" });
+        const foreign = uid(`unproven-google-${exitType}`);
+        directory.set(foreign, { id: foreign, primaryEmail: companyEmail });
+        const workflow = wasAlumniRequest
+          ? load("@/inngest/membership-transition-workflow")
+              .membershipTransitionWorkflow
+          : load("@/inngest/membership-cancellation-workflow")
+              .membershipCancellationWorkflow;
+        const effects = new Set([
+          "read-user-data",
+          "read-request-data",
+          "read-user-state-before-cancellation",
+          "read-user-state-before-alumni-transition",
+          "execute-cancellation-transaction",
+          "execute-alumni-transition",
+          "suspend-google-account",
+          "cancel-gocardless-mandate",
+          "erase-personal-data",
+          "hard-delete-google-account",
+          "null-start-email",
+        ]);
+        const visited: string[] = [];
+        const exit = () =>
+          workflow({
+            runId: uid(`legacy-run-${exitType}`),
+            event: {
+              data: {
+                userId,
+                transitionRequestId: requestId,
+                type: exitType,
+                reason: "resigned",
+                requiresAcknowledgement: false,
+                keepPersonalEmail: wasAlumniRequest,
+              },
+            },
+            step: {
+              run: async (id: string, perform: () => unknown) => {
+                visited.push(id);
+                if (effects.has(id)) return perform();
+              },
+              waitForEvent: async () => ({
+                data: { acknowledgedByUserId: actorId },
+              }),
+              sendEvent: async () => {},
+              sleep: () =>
+                assert.fail(
+                  "Manual Workspace review must not schedule an automatic deletion",
+                ),
+            },
+          });
+        const mutations = workspaceMutations.length;
+        assert.deepEqual(await exit(), {
+          outcome,
+          transitionRequestId: requestId,
+          workspaceCleanup: "manual_review",
+        });
+        assert.ok(
+          visited.includes("cancel-gocardless-mandate") &&
+            visited.includes("erase-personal-data"),
+        );
+        const readExit = () =>
+          db.query.membershipTransitionRequest.findFirst({
+            where: eq(membershipTransitionRequest.id, requestId),
+          });
+        const finished = await readExit();
+        assert.equal(finished?.status, "executed");
+        assert.equal(finished.workspaceReview?.status, "manual_review");
+        assert.equal(finished.workspaceReview.phase, "suspension");
+        assert.match(
+          finished.workspaceReview.reason,
+          /No saved Google subject/,
+        );
+        const person = await profile(userId);
+        assert.ok(person);
+        assert.equal(person.status, outcome);
+        assert.equal(person.legalMembershipState, "former_member");
+        assert.deepEqual(
+          [
+            person.email,
+            person.phone,
+            person.birthDate,
+            person.street,
+            person.eventInviteEmail,
+            person.gocardlessMandateId,
+            person.gocardlessCustomerId,
+          ],
+          Array(7).fill(null),
+        );
+        assert.equal(
+          person.personalEmail,
+          wasAlumniRequest ? personalEmail : null,
+        );
+        assert.deepEqual(
+          cancelledMandates.filter((id) => id === mandate),
+          [mandate],
+        );
+        assert.equal(
+          (
+            await db.query.legalMembership.findFirst({
+              where: eq(legalMembership.userId, userId),
+            })
+          )?.status,
+          "cancelled",
+        );
+        assert.equal((await exit()).outcome, "closed");
+        const logs = await db
+          .select()
+          .from(auditLog)
+          .where(eq(auditLog.subjectId, userId));
+        const reviews = logs.filter(
+          (l) => l.eventType === "membership.workspace_review_required",
+        );
+        assert.equal(reviews.length, 1);
+        assert.equal(
+          reviews[0].metadata.reason,
+          finished.workspaceReview.reason,
+        );
+
+        input.departureId = requestId;
+        assert.match((await submit(input)).error ?? "", /manual review/);
+        assert.match(
+          (
+            await submit({
+              ...input,
+              companyEmail: `qa.alternative-${userId}@start-berlin.com`,
+            })
+          ).error ?? "",
+          /manual review/,
+        );
+        const otherProfile = await former(`hold-competitor-${exitType}`);
+        assert.match(
+          (await submit({ ...otherProfile, companyEmail })).error ?? "",
+          /another Cockpit profile or pending invitation/,
+        );
+        const recheck = load(
+          `${path}reinvite-action`,
+        ).recheckWorkspaceReviewAction;
+        assert.match(
+          (await recheck({ userId, requestId })).error ?? "",
+          /still reports/,
+        );
+        const groups = load(
+          "../lib/google-workspace/directory.ts",
+        ) as typeof import("@/lib/google-workspace/directory");
+        await groups.addGroupMember("qa-group@example.invalid", companyEmail);
+        await groups.removeGroupMember(
+          "qa-group@example.invalid",
+          companyEmail,
+        );
+        assert.equal(workspaceMutations.length, mutations);
+        assert.deepEqual(directory.get(foreign), {
+          id: foreign,
+          primaryEmail: companyEmail,
+        });
+        const queued = events.length,
+          sent = messages.length;
+        directory.delete(foreign); // An administrator reconciles the external directory fixture.
+        assert.deepEqual(await recheck({ userId, requestId }), { error: null });
+        assert.deepEqual(await recheck({ userId, requestId }), { error: null });
+        assert.equal((await readExit())?.workspaceReview, null);
+        assert.equal(events.length, queued);
+        assert.equal(messages.length, sent);
+        assert.equal(await request(userId), undefined);
+        assert.deepEqual(await submit(input), { error: null }); // A separate explicit confirmation.
+        assert.equal(workspaceMutations.length, mutations);
+      },
+    );
+  }
+
+  await t.test(
+    "a disputed delayed Google deletion stays in review while its immutable subject still exists",
+    async () => {
+      const input = await former("manual-deletion");
+      const id = uid("held-google-subject"),
+        requestId = uid("held-deletion-request");
+      await db
+        .update(user)
+        .set({ email: input.companyEmail, googleWorkspaceSubject: id })
+        .where(eq(user.id, input.userId));
+      await db.insert(membershipTransitionRequest).values({
+        id: requestId,
+        userId: input.userId,
+        type: "cancellation",
+        status: "executed",
+      });
+      const dep = {
+        userId: input.userId,
+        transitionRequestId: requestId,
+        startEmail: input.companyEmail,
+        status: "cancelled" as const,
+      };
+      const candidate = {
+        id,
+        primaryEmail: input.companyEmail,
+        suspended: false,
+        creationTime: "2000-01-01",
+      };
+      const read = async (key: string) =>
+        key === id || key === candidate.primaryEmail ? candidate : null;
+      const api = load(
+        "./workspace-offboarding",
+      ) as typeof import("./workspace-offboarding");
+      const perform = () =>
+        api.runWorkspaceDepartureStep(db, dep, "deletion", id, () =>
+          api.finishWorkspaceDeparture(db, dep, {
+            workspaceId: id,
+            lookup: read,
+            remove: async () => assert.fail(),
+          }),
+        );
+      assert.deepEqual(await perform(), {
+        status: "manual_review",
+        workspaceId: null,
+      });
+      assert.deepEqual(await perform(), {
+        status: "manual_review",
+        workspaceId: null,
+      });
+      await api.finishWorkspaceDeparture(db, dep); // A legacy null-email checkpoint does not release the hold.
+      const record = () =>
+        db.query.membershipTransitionRequest.findFirst({
+          where: eq(membershipTransitionRequest.id, requestId),
+        });
+      assert.equal((await record())?.workspaceReview?.phase, "deletion");
+      assert.equal((await record())?.workspaceReview?.workspaceId, id);
+      candidate.primaryEmail = "qa.renamed-manual@start-berlin.com";
+      const administrator = { id: actorId, name: "Fixture Admin" };
+      assert.match(
+        (
+          await api.recheckWorkspaceDeparture(
+            db,
+            input.userId,
+            requestId,
+            administrator,
+            read,
+          )
+        ).error ?? "",
+        /still reports/,
+      );
+      const unavailable = async () => {
+        throw new Error("Synthetic Directory outage");
+      };
+      assert.match(
+        (
+          await api.recheckWorkspaceDeparture(
+            db,
+            input.userId,
+            requestId,
+            administrator,
+            unavailable,
+          )
+        ).error ?? "",
+        /remains open/,
+      );
+      assert.ok((await record())?.workspaceReview);
+      assert.deepEqual(
+        await api.recheckWorkspaceDeparture(
+          db,
+          input.userId,
+          requestId,
+          administrator,
+          async () => null,
+        ),
+        { error: null },
+      );
+    },
+  );
+
+  await t.test(
+    "a returned legacy alumnus with only an old batch starts at the new admission, without a backdated follow-up",
+    async () => {
+      const payments = load(
+        "./membership-payments",
+      ) as typeof import("./membership-payments");
+      const batchNumber = 20000000 + parseInt(run.slice(0, 5), 16);
+      const oldBatchDate = "2001-04-15";
+      await db
+        .insert(batch)
+        .values({ number: batchNumber, startDate: oldBatchDate });
+      const returning = await former("imported-alumni", {
+        status: "alumni",
+        legalMembershipState: "not_member",
+        batchNumber,
+      });
+      assert.deepEqual(await submit(returning), { error: null });
+      const welcome = events.at(-1);
+      assert.ok(welcome);
+      await runWorkflow(welcome);
+      assert.equal(await request(returning.userId), undefined);
+      assert.equal(
+        await db.query.legalMembership.findFirst({
+          where: eq(legalMembership.userId, returning.userId),
+        }),
+        undefined,
+      );
+      assert.equal(
+        await db.query.membershipTransitionRequest.findFirst({
+          where: eq(membershipTransitionRequest.userId, returning.userId),
+        }),
+        undefined,
+      );
+      assert.equal(
+        await db.query.membershipPayments.findFirst({
+          where: eq(membershipPayments.userId, returning.userId),
+        }),
+        undefined,
+      );
+      const now = new Date();
+      const admissionDate = now.toISOString().slice(0, 10);
+      await db.insert(legalMembership).values({
+        id: uid("first-return-tenure"),
+        userId: returning.userId,
+        status: "active",
+        startedAt: now,
+        activatedAt: now,
+      });
+      await db
+        .update(user)
+        .set({
+          legalMembershipState: "active_member",
+          gocardlessMandateId: uid("first-return-mandate"),
+        })
+        .where(eq(user.id, returning.userId));
+      const selected = await payments.getMembersNeedingProposal(db, [
+        returning.userId,
+      ]);
+      assert.equal(selected[0]?.returnAdmissionDate, admissionDate);
+      assert.equal(await payments.batchCreateProposedPayments(selected), 1);
+      const proposal = await db.query.membershipPayments.findFirst({
+        where: eq(membershipPayments.userId, returning.userId),
+      });
+      assert.ok(proposal);
+      assert.equal(proposal.activationDate, admissionDate);
+      await db
+        .update(membershipPayments)
+        .set({ status: "paid_out", gocardlessPaymentId: uid("settled-return") })
+        .where(eq(membershipPayments.id, proposal.id));
+      const next = await payments.getMembersNeedingProposal(db, [
+        returning.userId,
+      ]);
+      assert.equal(await payments.batchCreateProposedPayments(next), 0);
+      assert.equal(await payments.batchCreateProposedPayments(selected), 0); // A delayed copy of the first selection is safe too.
+      const history = await db
+        .select()
+        .from(membershipPayments)
+        .where(eq(membershipPayments.userId, returning.userId));
+      assert.deepEqual(
+        history.map((p) => [
+          p.id,
+          p.status,
+          p.activationDate,
+          p.gocardlessPaymentId,
+        ]),
+        [[proposal.id, "paid_out", admissionDate, uid("settled-return")]],
+      );
+
+      // Normal first admission still starts with the cohort. A mere invitation request is insufficient.
+      const first = await former("ordinary-first-cycle", {
+        status: "member",
+        legalMembershipState: "active_member",
+        batchNumber,
+        gocardlessMandateId: uid("ordinary-first-mandate"),
+      });
+      await db.insert(legalMembership).values({
+        id: uid("ordinary-first-tenure"),
+        userId: first.userId,
+        status: "active",
+        startedAt: now,
+        activatedAt: now,
+      });
+      await db.insert(auditLog).values({
+        id: uid("unfulfilled-request"),
+        category: "user",
+        eventType: "user.reinvitation_requested",
+        subjectId: first.userId,
+      });
+      const ordinary = await payments.getMembersNeedingProposal(db, [
+        first.userId,
+      ]);
+      assert.equal(ordinary[0]?.returnAdmissionDate, null);
+      assert.equal(await payments.batchCreateProposedPayments(ordinary), 1);
+      assert.equal(
+        (
+          await db.query.membershipPayments.findFirst({
+            where: eq(membershipPayments.userId, first.userId),
+          })
+        )?.activationDate,
+        oldBatchDate,
       );
     },
   );
