@@ -1,0 +1,2 @@
+ALTER TABLE "membership_transition_request" ADD COLUMN "workspace_review" jsonb;--> statement-breakpoint
+CREATE INDEX "transition_workspace_review_email_idx" ON "membership_transition_request" USING btree (lower("workspace_review"->>'startEmail')) WHERE "membership_transition_request"."workspace_review" is not null;

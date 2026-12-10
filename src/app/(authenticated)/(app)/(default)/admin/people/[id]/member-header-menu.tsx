@@ -1,6 +1,6 @@
 "use client";
 
-import { MoreHorizontal, UserCog } from "lucide-react";
+import { MailPlus, MoreHorizontal, UserCog } from "lucide-react";
 import { useAction } from "next-safe-action/hooks";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -20,13 +20,22 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { impersonateAction } from "./impersonate-action";
+import { type ReinvitationDetails, ReinviteDialog } from "./reinvite-dialog";
 
 interface MemberHeaderMenuProps {
   userId: string;
   userEmail: string;
+  canImpersonate: boolean;
+  reinvitation: ReinvitationDetails | null;
 }
 
-export function MemberHeaderMenu({ userId, userEmail }: MemberHeaderMenuProps) {
+export function MemberHeaderMenu({
+  userId,
+  userEmail,
+  canImpersonate,
+  reinvitation,
+}: MemberHeaderMenuProps) {
+  const [reinviteOpen, setReinviteOpen] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
 
   const { execute, isPending } = useAction(impersonateAction, {
@@ -44,17 +53,40 @@ export function MemberHeaderMenu({ userId, userEmail }: MemberHeaderMenuProps) {
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" className="h-8 w-8 p-0">
-            <span className="sr-only">Open menu</span>
+            <span className="sr-only">Profile actions</span>
             <MoreHorizontal className="h-4 w-4" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => setDialogOpen(true)}>
-            <UserCog className="mr-2 h-4 w-4" />
-            Impersonate
-          </DropdownMenuItem>
+          {reinvitation && (
+            <DropdownMenuItem onSelect={() => setReinviteOpen(true)}>
+              <MailPlus />
+              {reinvitation.workspaceReviewId
+                ? "Review Workspace offboarding"
+                : reinvitation.pending
+                  ? "View invitation"
+                  : "Reinvite as Supporting Alumni"}
+            </DropdownMenuItem>
+          )}
+          {canImpersonate && (
+            <DropdownMenuItem onSelect={() => setDialogOpen(true)}>
+              <UserCog className="mr-2 h-4 w-4" />
+              Impersonate
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
+
+      {reinvitation && (
+        <Dialog open={reinviteOpen} onOpenChange={setReinviteOpen}>
+          {reinviteOpen && (
+            <ReinviteDialog
+              details={reinvitation}
+              close={() => setReinviteOpen(false)}
+            />
+          )}
+        </Dialog>
+      )}
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent>

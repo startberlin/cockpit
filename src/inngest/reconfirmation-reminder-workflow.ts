@@ -1,9 +1,11 @@
 import db from "@/db";
+import { getReconfirmationDeliveryState } from "@/db/membership";
 import StartCockpitEnabledEmail from "@/emails/auth/start-cockpit-enabled";
 import MembershipApplicationReadyEmail from "@/emails/membership/admission/membership-application-ready";
 import { env } from "@/env";
 import { sendEmail } from "@/lib/email";
 import { events, inngest } from "@/lib/inngest";
+import { publishMembershipSubmission } from "@/lib/membership-submission";
 import { track } from "@/lib/posthog-server";
 import { getOnboardingProgress } from "@/schema/onboarding-progress";
 import { notifyUntil, REMINDER_TOTAL_DAYS } from "./lib/step-loops";
@@ -26,8 +28,8 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
     idempotency: "event.data.legalMembershipId",
     cancelOn: [
       {
-        event: events.cancellationRequested.name,
-        if: "async.data.userId == event.data.userId",
+        event: events.membershipTenureEnded.name,
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
       {
         event: events.reconfirmationSubmitted.name,
@@ -47,12 +49,15 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
       timeoutDays: REMINDER_TOTAL_DAYS,
       remindEveryDays: REMINDER_INTERVAL_DAYS,
       send: async (index) => {
-        const lm = await db.query.legalMembership.findFirst({
-          where: (l, { eq }) => eq(l.id, legalMembershipId),
-          columns: { status: true },
-        });
-
-        if (!lm || lm.status !== "membership_reconfirmation_pending") return;
+        const state = await getReconfirmationDeliveryState(
+          userId,
+          legalMembershipId,
+        );
+        if (state === "awaiting_dispatch") {
+          await publishMembershipSubmission(legalMembershipId, userId, true);
+          return;
+        }
+        if (state !== "awaiting_signature") return;
 
         const u = await db.query.user.findFirst({
           where: (uu, { eq }) => eq(uu.id, userId),
@@ -82,6 +87,8 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
                 : "Reminder: confirm your START Berlin membership",
             react: MembershipApplicationReadyEmail({
               firstName: u.firstName ?? "",
+              receivingReason:
+                "You're receiving this because your membership details are due for confirmation in START Cockpit.",
               applicationUrl: `${env.NEXT_PUBLIC_COCKPIT_URL}/membership`,
               isReminder: index > 0,
             }),

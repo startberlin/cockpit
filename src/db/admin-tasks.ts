@@ -1,6 +1,6 @@
 "server-only";
 
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import {
   hasAdminGrant,
   hasPeopleAdminGrant,
@@ -97,6 +97,11 @@ async function fetchAdmissionTasks(
   if (departmentFilter !== null && departmentFilter.length === 0) return [];
 
   const conditions = [isNotNull(legalMembership.boardResolutionText)];
+  if (currentUserId) {
+    conditions.push(
+      sql`(${legalMembership.userId} <> ${currentUserId} OR ${legalMembership.status} <> 'admission_pending')`,
+    );
+  }
   if (memberIdFilter && memberIdFilter.length > 0) {
     conditions.push(inArray(legalMembership.userId, memberIdFilter));
   }
@@ -292,7 +297,11 @@ export async function getAdminTasksPage(
 
   if (canViewAnyAdmission(authority) && includeKind("admission")) {
     fetchPromises.push(
-      fetchAdmissionTasks(admissionDeptFilter, memberIds, currentUserId),
+      fetchAdmissionTasks(
+        admissionDeptFilter,
+        memberIds,
+        currentUserId ?? authority.userId,
+      ),
     );
   }
 
@@ -339,7 +348,9 @@ export async function getAllVisibleTaskMembers(
   const fetchPromises: Promise<AdminTaskRow[]>[] = [];
 
   if (canViewAnyAdmission(authority)) {
-    fetchPromises.push(fetchAdmissionTasks(admissionDeptFilter));
+    fetchPromises.push(
+      fetchAdmissionTasks(admissionDeptFilter, undefined, authority.userId),
+    );
   }
 
   const canViewTransitions = canViewAllTrans || headedDepartments.length > 0;

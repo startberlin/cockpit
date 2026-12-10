@@ -9,8 +9,12 @@ export const events = {
     schema: staticSchema<{ submissionId: string }>(),
   }),
   jobboardSubmissionEmailsDue: eventType("jobboard/submission-emails.due"),
+  profileReinvited: eventType("cockpit/profile.reinvited", {
+    schema: staticSchema<{ userId: string; invitationId: string }>(),
+  }),
   userCreated: eventType("user.created", {
     schema: staticSchema<{
+      userId?: string;
       firstName: string;
       lastName: string;
       personalEmail: string;
@@ -108,6 +112,9 @@ export const events = {
     schema: staticSchema<{
       transitionRequestId: string;
     }>(),
+  }),
+  membershipTenureEnded: eventType("membership/tenure.ended", {
+    schema: staticSchema<{ userId: string; legalMembershipId: string }>(),
   }),
   cancellationAcknowledged: eventType("membership/cancellation.acknowledged", {
     schema: staticSchema<{

@@ -1,9 +1,7 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { after } from "next/server";
-import db from "@/db";
-import { user as userTable } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { actionClient } from "@/lib/action-client";
 import { track } from "@/lib/posthog-server";
 import { settingsSchema } from "./settings-validation";
@@ -13,26 +11,23 @@ export const saveSettingsAction = actionClient
   .action(async ({ ctx, parsedInput }) => {
     const current = ctx.user;
 
-    await db
-      .update(userTable)
-      .set({
-        personalEmail: parsedInput.personalEmail,
-        phone: parsedInput.phone,
-        street: parsedInput.street,
-        city: parsedInput.city,
-        state: parsedInput.state,
-        zip: parsedInput.zip,
-        country: parsedInput.country,
-        dataLastConfirmedAt: new Date(),
-        ...(parsedInput.eventEmailPreference !== undefined && {
-          eventEmailPreference: parsedInput.eventEmailPreference,
-          eventInviteEmail:
-            parsedInput.eventEmailPreference === "custom"
-              ? (parsedInput.eventInviteEmail ?? null)
-              : null,
-        }),
-      })
-      .where(eq(userTable.id, ctx.user.id));
+    await updateProfileContact(ctx.user.id, {
+      personalEmail: parsedInput.personalEmail,
+      phone: parsedInput.phone,
+      street: parsedInput.street,
+      city: parsedInput.city,
+      state: parsedInput.state,
+      zip: parsedInput.zip,
+      country: parsedInput.country,
+      dataLastConfirmedAt: new Date(),
+      ...(parsedInput.eventEmailPreference !== undefined && {
+        eventEmailPreference: parsedInput.eventEmailPreference,
+        eventInviteEmail:
+          parsedInput.eventEmailPreference === "custom"
+            ? (parsedInput.eventInviteEmail ?? null)
+            : null,
+      }),
+    });
 
     const changedFields: string[] = [];
 

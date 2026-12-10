@@ -1,6 +1,7 @@
 import "server-only";
 
 import db from "@/db";
+import { currentSystemGroupMembership } from "@/db/current-group-membership";
 import {
   addGroupMember,
   removeGroupMember,
@@ -68,14 +69,18 @@ export const syncUserSystemGroupsWorkflow = inngest.createFunction(
     const { email } = syncData;
 
     for (const g of syncData.toAdd) {
-      await step.run(`add-${g.slug}`, () =>
-        addGroupMember(g.googleGroupEmail, email),
-      );
+      await step.run(`add-${g.slug}`, async () => {
+        if (await currentSystemGroupMembership(userId, email, g.slug))
+          await addGroupMember(g.googleGroupEmail, email);
+      });
     }
     for (const g of syncData.toRemove) {
-      await step.run(`remove-${g.slug}`, () =>
-        removeGroupMember(g.googleGroupEmail, email),
-      );
+      await step.run(`remove-${g.slug}`, async () => {
+        if (
+          (await currentSystemGroupMembership(userId, email, g.slug)) === false
+        )
+          await removeGroupMember(g.googleGroupEmail, email);
+      });
     }
 
     return { added: syncData.toAdd.length, removed: syncData.toRemove.length };

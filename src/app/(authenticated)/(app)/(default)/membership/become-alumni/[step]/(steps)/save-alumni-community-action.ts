@@ -1,9 +1,7 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { z } from "zod";
-import db from "@/db";
-import { user as userTable } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { actionClient } from "@/lib/action-client";
 
 const schema = z.object({
@@ -16,10 +14,9 @@ export const saveAlumniCommunityAction = actionClient
   .inputSchema(schema)
   .action(async ({ ctx, parsedInput }) => {
     if (parsedInput.personalEmail) {
-      await db
-        .update(userTable)
-        .set({ personalEmail: parsedInput.personalEmail })
-        .where(eq(userTable.id, ctx.user.id));
+      await updateProfileContact(ctx.user.id, {
+        personalEmail: parsedInput.personalEmail,
+      });
     }
     return { success: true };
   });

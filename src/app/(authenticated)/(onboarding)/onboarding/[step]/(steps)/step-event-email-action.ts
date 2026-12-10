@@ -1,10 +1,8 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { after } from "next/server";
 import { z } from "zod";
-import db from "@/db";
-import { user as userTable } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { actionClient } from "@/lib/action-client";
 import { events, inngest } from "@/lib/inngest";
 import { track } from "@/lib/posthog-server";
@@ -31,16 +29,13 @@ const schema = z
 export const saveEventEmailPreferenceAction = actionClient
   .inputSchema(schema)
   .action(async ({ ctx, parsedInput }) => {
-    await db
-      .update(userTable)
-      .set({
-        eventEmailPreference: parsedInput.eventEmailPreference,
-        eventInviteEmail:
-          parsedInput.eventEmailPreference === "custom"
-            ? (parsedInput.eventInviteEmail ?? null)
-            : null,
-      })
-      .where(eq(userTable.id, ctx.user.id));
+    await updateProfileContact(ctx.user.id, {
+      eventEmailPreference: parsedInput.eventEmailPreference,
+      eventInviteEmail:
+        parsedInput.eventEmailPreference === "custom"
+          ? (parsedInput.eventInviteEmail ?? null)
+          : null,
+    });
 
     try {
       await inngest.send({

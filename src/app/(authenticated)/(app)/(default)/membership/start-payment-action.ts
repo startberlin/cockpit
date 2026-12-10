@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { after } from "next/server";
 import db from "@/db";
 import { newMembershipSessionId } from "@/db/membership";
@@ -39,7 +39,11 @@ export const startMembershipPaymentAction = actionClient.action(
         .update(user)
         .set({ gocardlessSetupSessionId: candidate })
         .where(
-          and(eq(user.id, ctx.user.id), isNull(user.gocardlessSetupSessionId)),
+          and(
+            eq(user.id, ctx.user.id),
+            eq(user.legalMembershipState, "active_member"),
+            isNull(user.gocardlessSetupSessionId),
+          ),
         );
 
       // Re-read: if a concurrent call stored its session first, adopt that one.
@@ -47,9 +51,10 @@ export const startMembershipPaymentAction = actionClient.action(
         where: eq(user.id, ctx.user.id),
         columns: { gocardlessSetupSessionId: true, gocardlessCustomerId: true },
       });
-      localSessionId = freshUser?.gocardlessSetupSessionId ?? candidate;
-      existingCustomerId =
-        freshUser?.gocardlessCustomerId ?? existingCustomerId;
+      if (!freshUser?.gocardlessSetupSessionId)
+        throw new Error("This membership setup is no longer active.");
+      localSessionId = freshUser.gocardlessSetupSessionId;
+      existingCustomerId = freshUser.gocardlessCustomerId;
     }
 
     const returnUrl = `${env.NEXT_PUBLIC_COCKPIT_URL}/membership/payment-return`;
@@ -78,22 +83,24 @@ export const startMembershipPaymentAction = actionClient.action(
       existingCustomerId,
     });
 
-    // Store the billing request ID so the redirect page can reconcile
-    // directly without waiting for the webhook.
-    await db
+    // A provider reply from an earlier tenure must not restore cleared references.
+    const [saved] = await db
       .update(user)
-      .set({ gocardlessBillingRequestId: flow.billingRequestId })
-      .where(eq(user.id, ctx.user.id));
-
-    // Persist customer ID so retries reuse the same GC customer.
-    if (flow.customerId && !existingCustomerId) {
-      await db
-        .update(user)
-        .set({ gocardlessCustomerId: flow.customerId })
-        .where(
-          and(eq(user.id, ctx.user.id), isNull(user.gocardlessCustomerId)),
-        );
-    }
+      .set({
+        gocardlessBillingRequestId: flow.billingRequestId,
+        ...(flow.customerId && {
+          gocardlessCustomerId: sql`coalesce(${user.gocardlessCustomerId}, ${flow.customerId})`,
+        }),
+      })
+      .where(
+        and(
+          eq(user.id, ctx.user.id),
+          eq(user.legalMembershipState, "active_member"),
+          eq(user.gocardlessSetupSessionId, localSessionId),
+        ),
+      )
+      .returning({ id: user.id });
+    if (!saved) throw new Error("This membership setup is no longer active.");
 
     after(() =>
       track({

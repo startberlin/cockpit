@@ -3,11 +3,11 @@
 import { CircleCheck } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useAction } from "next-safe-action/hooks";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { FieldDescription, FieldLegend, FieldSet } from "@/components/ui/field";
 import type { User } from "@/db/schema/auth";
 import type { MembershipApplication } from "@/db/schema/membership-application";
-import { handleError } from "@/lib/utils";
 import { submitApplicationAction } from "../submit-application-action";
 
 function formatBirthDate(birthDate: string): string {
@@ -27,6 +27,7 @@ const CONFIRMED_DECLARATIONS = [
 ];
 
 interface StepReviewProps {
+  canSubmitPersonally: boolean;
   user: Pick<User, "firstName" | "lastName">;
   legalMembershipId: string;
   draft: MembershipApplication;
@@ -34,6 +35,7 @@ interface StepReviewProps {
 }
 
 export function StepReview({
+  canSubmitPersonally,
   user,
   legalMembershipId,
   draft,
@@ -43,7 +45,12 @@ export function StepReview({
 
   const { execute, isPending } = useAction(submitApplicationAction, {
     onSuccess: () => router.push("/membership"),
-    onError: handleError,
+    onError: ({ error }) =>
+      toast.error(
+        error.validationErrors?.legalMembershipId?._errors?.[0] ??
+          error.serverError ??
+          "Unable to submit your application.",
+      ),
   });
 
   return (
@@ -106,9 +113,15 @@ export function StepReview({
         </ul>
       </FieldSet>
 
+      {!canSubmitPersonally && (
+        <FieldDescription>
+          The applicant must submit this application from their own account.
+          Submission is disabled during impersonation.
+        </FieldDescription>
+      )}
       <Button
         onClick={() => execute({ legalMembershipId })}
-        disabled={isPending}
+        disabled={isPending || !canSubmitPersonally}
       >
         {isPending
           ? "Submitting…"
