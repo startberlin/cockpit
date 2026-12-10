@@ -33,7 +33,11 @@ Pause and close remove the role from active listings. Expiry is enforced when re
 
 Active department heads and co-leads across all departments and the Legal Board receive a personal Cockpit notice for each new employer submission. When transactional mail is enabled, Cockpit also queues one email per recipient in the same database transaction. The email includes the company name, role title and a link to the recipient's protected notice. Multiple qualifying positions and repeated submissions with the same request ID do not create extra notices. Editing the submission requires separate Jobboard access.
 
-New submissions trigger the Inngest email worker as soon as the submission commits in both production and staging. Production also checks the outbox daily at 06:15 Europe/Berlin to recover notifications whose event was lost. Staging uses events only. When a batch leaves work in the outbox, the worker schedules a one-off continuation. This also handles a pending retry after a confirmed SES rate limit.
+New submissions trigger the Inngest email worker as soon as the submission commits in both production and staging. Production also checks the outbox daily at 06:15 Europe/Berlin to recover notifications whose event was lost. When a batch leaves work in the outbox, the worker schedules a one-off continuation. This also handles a pending retry after a confirmed SES rate limit.
+
+Staging uses events only. On the first staging deployment that removes the old timer, wait for the Inngest sync to finish and confirm the worker lists both event triggers. Then send one `jobboard/submission-emails.due` event with `{}` in the Staging Inngest environment. This picks up work left by the old worker or queued during the sync. Verify that the run completes and that any future retry has a continuation. An empty outbox ends the run.
+
+The same event can wake the staging worker later if an initial submission event is lost and no further event arrives.
 
 The worker checks the recipient's current eligibility and verified Cockpit account address before sending. Existing inbox notices are not backfilled. Only a confirmed rate limit is retried, up to three total attempts. An ambiguous provider response is recorded for investigation instead of automatically sending another copy. Provider acceptance does not confirm mailbox delivery. Use the existing Cockpit SES configuration and Inngest environment for that deployment. Keep `DISABLE_EMAIL=true` for local tests unless using an isolated mail transport.
 
