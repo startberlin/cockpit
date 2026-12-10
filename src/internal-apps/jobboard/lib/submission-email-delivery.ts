@@ -86,9 +86,10 @@ export async function nextSubmissionEmailWakeAt(
     if (overdue >= 15 * 60_000) interval = 15 * 60_000;
     else if (overdue >= 5 * 60_000) interval = 5 * 60_000;
     earliest = (Math.floor(now / interval) + 1) * interval;
-    // Another notification's retry or claim expiry can be due sooner.
-    const nextFuture = await queue.nextActionAt(new Date(now));
-    if (nextFuture !== null) earliest = Math.min(earliest, nextFuture);
+    // Include rows that became due after the delivery step finished.
+    const unlocked = await queue.nextActionAt("unlocked");
+    if (unlocked !== null)
+      earliest = Math.min(earliest, Math.max(now, unlocked));
   }
   // Use one event ID per future second. A full batch can still continue promptly.
   return (Math.floor(earliest / 1000) + 1) * 1000;

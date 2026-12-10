@@ -360,6 +360,14 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
           totals,
           time.getTime(),
         );
+        if (runsWhileLocked === 0) {
+          // A separate Inngest step might run after the other row is already due.
+          const delayedStep = laterDue + 2000;
+          assert.equal(
+            await nextSubmissionEmailWakeAt(queue, totals, delayedStep),
+            delayedStep + 1000,
+          );
+        }
         assert.ok(wakeAt !== null && wakeAt > time.getTime());
         time = new Date(wakeAt);
         assert.ok(

@@ -10,7 +10,7 @@ test("registers the submission email worker and continues only outstanding work"
   const originalLoad = modules._load;
   // Inspect the SDK registration without initializing the database or SES.
   const nextActionAt = t.mock.fn(
-    async (_after?: Date): Promise<number | null> => null,
+    async (_scope?: "all" | "unlocked"): Promise<number | null> => null,
   );
   const stubs: Record<string, unknown> = {
     "server-only": {},
@@ -88,7 +88,9 @@ test("registers the submission email worker and continues only outstanding work"
           : execute(),
       sendEvent,
     };
-    nextActionAt.mock.mockImplementation(async (after) => (after ? null : due));
+    nextActionAt.mock.mockImplementation(async (scope) =>
+      scope === "unlocked" ? null : due,
+    );
     const handler = register.mock.calls[0].arguments[1] as unknown as (ctx: {
       step: typeof step;
     }) => Promise<unknown>;

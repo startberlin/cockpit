@@ -58,9 +58,10 @@ test("overlapping empty runs share one retry slot while an overdue row is locked
   );
   const hour = Date.UTC(2026, 11, 10, 12);
   const due = hour - 60 * 60_000;
-  let future: number | null = null;
+  let unlocked: number | null = null;
   const pending = {
-    nextActionAt: async (after?: Date) => (after ? future : due),
+    nextActionAt: async (scope?: "all" | "unlocked") =>
+      scope === "unlocked" ? unlocked : due,
   };
   for (const offset of [1, 59_000, 6 * 60_000, 14 * 60_000]) {
     assert.equal(
@@ -68,10 +69,14 @@ test("overlapping empty runs share one retry slot while an overdue row is locked
       hour + 15 * 60_000 + 1000,
     );
   }
-  future = hour + 2 * 60_000;
+  unlocked = hour + 2 * 60_000;
   assert.equal(
     await nextSubmissionEmailWakeAt(pending, empty, hour),
-    future + 1000,
+    unlocked + 1000,
+  );
+  assert.equal(
+    await nextSubmissionEmailWakeAt(pending, empty, unlocked + 2000),
+    unlocked + 3000,
   );
 });
 
