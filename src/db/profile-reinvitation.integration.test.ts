@@ -7,7 +7,12 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Common } from "googleapis";
 import { Pool } from "pg";
-import type { ReactElement } from "react";
+import {
+  Children,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { z } from "zod";
 import type { ReinviteProfileInput } from "@/lib/profile-reinvitation";
@@ -871,6 +876,68 @@ it("reinvites the same former profile through the admin action and welcome workf
       await finishWorkspaceDeparture(db, data, legacy);
       assert.deepEqual(removed, [candidate.id]);
       assert.equal((await profile(input.userId))?.email, null);
+    },
+  );
+
+  await t.test(
+    "the profile menu resumes a prepared welcome after a board proposal starts",
+    async () => {
+      const input = await former("pending-admission");
+      queueFails = true;
+      try {
+        await assert.rejects(submit(input), /Queue unavailable/);
+      } finally {
+        queueFails = false;
+      }
+      await db.insert(legalMembership).values({
+        id: uid("fresh-proposal"),
+        userId: input.userId,
+        status: "admission_pending",
+      });
+      type Details = { pending: boolean; blocked: string | null };
+      function invitationFromMenu(node: ReactNode): Details | undefined {
+        if (
+          !isValidElement<{ children?: ReactNode; reinvitation?: Details }>(
+            node,
+          )
+        )
+          return;
+        return (
+          node.props.reinvitation ??
+          Children.toArray(node.props.children)
+            .map(invitationFromMenu)
+            .find(Boolean)
+        );
+      }
+      const model = invitationFromMenu(
+        await header({ userId: input.userId, canImpersonate: false }),
+      );
+      assert.ok(model?.pending);
+      assert.equal(model.blocked, null);
+
+      const sent = messages.length;
+      const googleAccounts = directory.size;
+      assert.deepEqual(await submit(input), { error: null });
+      const resume = events.at(-1);
+      assert.ok(resume);
+      await runWorkflow(resume);
+      assert.deepEqual(
+        messages.slice(sent).map((m) => m.to),
+        [input.personalEmail, input.companyEmail],
+      );
+      assert.equal(directory.size, googleAccounts);
+      assert.equal(
+        (await profile(input.userId))?.legalMembershipState,
+        "former_member",
+      );
+      assert.equal(
+        (
+          await db.query.legalMembership.findFirst({
+            where: eq(legalMembership.userId, input.userId),
+          })
+        )?.status,
+        "admission_pending",
+      );
     },
   );
 

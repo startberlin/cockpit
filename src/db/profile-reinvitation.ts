@@ -29,10 +29,11 @@ type Database = typeof db;
 type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
 export class ReinvitationConflict extends Error {}
 
-export async function getDepartureState(
+export async function getReinvitationEligibility(
   store: Pick<Database, "query">,
   userId: string,
   email: string | null,
+  phase: "prepare" | "deliver",
 ) {
   const [open, lastDeparture, tenure] = await Promise.all([
     store.query.membershipTransitionRequest.findFirst({
@@ -42,22 +43,24 @@ export async function getDepartureState(
         inArray(transition.status, ["pending", "acknowledged"]),
       ),
     }),
-    store.query.membershipTransitionRequest.findFirst({
-      columns: { id: true },
-      where: and(
-        eq(transition.userId, userId),
-        eq(transition.status, "executed"),
-        inArray(transition.type, ["cancellation", "alumni_request"]),
-      ),
-      orderBy: [desc(transition.requestedAt), desc(transition.id)],
-    }),
-    store.query.legalMembership.findFirst({
-      columns: { id: true },
-      where: and(
-        eq(legalMembership.userId, userId),
-        inArray(legalMembership.status, LIVE_TENURE_STATUSES),
-      ),
-    }),
+    phase === "prepare" &&
+      store.query.membershipTransitionRequest.findFirst({
+        columns: { id: true },
+        where: and(
+          eq(transition.userId, userId),
+          eq(transition.status, "executed"),
+          inArray(transition.type, ["cancellation", "alumni_request"]),
+        ),
+        orderBy: [desc(transition.requestedAt), desc(transition.id)],
+      }),
+    phase === "prepare" &&
+      store.query.legalMembership.findFirst({
+        columns: { id: true },
+        where: and(
+          eq(legalMembership.userId, userId),
+          inArray(legalMembership.status, LIVE_TENURE_STATUSES),
+        ),
+      }),
   ]);
   let blocked: string | null = null;
   if (open || (lastDeparture && email))
@@ -65,7 +68,7 @@ export async function getDepartureState(
       "Wait for offboarding to finish, including the scheduled Workspace deletion.";
   else if (tenure)
     blocked = "This profile already has an open legal membership.";
-  return { departureId: lastDeparture?.id ?? null, blocked };
+  return { departureId: lastDeparture ? lastDeparture.id : null, blocked };
 }
 
 export async function lockInvitationAddresses(tx: Tx, addresses: string[]) {
@@ -125,10 +128,11 @@ async function checkFormerProfile(
 ) {
   if (!isFormerProfile(profile))
     throw new ReinvitationConflict("Only a former profile can be reinvited.");
-  const { blocked, departureId } = await getDepartureState(
+  const { blocked, departureId } = await getReinvitationEligibility(
     tx,
     profile.id,
     profile.email,
+    "prepare",
   );
   if (blocked) throw new ReinvitationConflict(blocked);
   if (departureId !== input.departureId)
@@ -246,7 +250,13 @@ export async function prepareReinvitation(
           error:
             "This profile has changed. Check the confirmed addresses before continuing.",
         };
-      return { error: null };
+      const { blocked } = await getReinvitationEligibility(
+        tx,
+        profile.id,
+        profile.email,
+        "deliver",
+      );
+      return { error: blocked };
     }
 
     await checkFormerProfile(tx, profile, input);

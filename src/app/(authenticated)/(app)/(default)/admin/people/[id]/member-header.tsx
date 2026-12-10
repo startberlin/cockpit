@@ -3,7 +3,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import db from "@/db";
 import { getUserDetails } from "@/db/people";
-import { getDepartureState } from "@/db/profile-reinvitation";
+import { getReinvitationEligibility } from "@/db/profile-reinvitation";
 import type { LegalMembershipState } from "@/db/schema/auth";
 import { DEPARTMENT_NAMES } from "@/lib/departments";
 import { generateCompanyEmail } from "@/lib/google-workspace/email";
@@ -39,10 +39,11 @@ export async function MemberHeader({
       where: (i, { eq }) => eq(i.userId, userId),
     });
     if (pending || former) {
-      const departure = await getDepartureState(
+      const departure = await getReinvitationEligibility(
         db,
         userId,
-        former ? user.email : null,
+        user.email,
+        pending && pending.stage !== "reserved" ? "deliver" : "prepare",
       );
       const sending =
         pending?.stage === "sending_signin" ||
