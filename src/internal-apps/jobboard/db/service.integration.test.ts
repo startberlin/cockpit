@@ -325,9 +325,20 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal((await state(exhausted)).emailAttempts, 3);
 
     const blocked = await createDue();
-    const locker = await pool.connect();
+    const later = await createDue();
     const lockStarted = time.getTime();
+    const laterDue = lockStarted + 2 * 60_000;
+    await db
+      .update(notification)
+      .set({ emailNextActionAt: new Date(lockStarted - 60 * 60_000) })
+      .where(owned(blocked));
+    await db
+      .update(notification)
+      .set({ emailNextActionAt: new Date(laterDue) })
+      .where(owned(later));
+    const locker = await pool.connect();
     let runsWhileLocked = 0;
+    const sentAt: number[] = [];
     try {
       await locker.query("BEGIN");
       await locker.query(
@@ -335,11 +346,17 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
         [userId, blocked],
       );
       while (time.getTime() < lockStarted + 10 * 60_000) {
-        const totals = await drainSubmissionEmailQueue(queue, async () =>
-          assert.fail("A locked notification cannot be sent"),
-        );
-        const wakeAt = nextSubmissionEmailWakeAt(
-          await queue.nextActionAt(),
+        const totals = await drainSubmissionEmailQueue(queue, async (row) => {
+          assert.equal(
+            row.submissionId,
+            later,
+            "the locked row cannot be sent",
+          );
+          sentAt.push(time.getTime());
+          return "accepted";
+        });
+        const wakeAt = await nextSubmissionEmailWakeAt(
+          queue,
           totals,
           time.getTime(),
         );
@@ -354,6 +371,7 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
       await locker.query("ROLLBACK");
       locker.release();
     }
+    assert.deepEqual(sentAt, [laterDue + 1000]);
     assert.equal(
       (await drainSubmissionEmailQueue(queue, async () => "accepted")).accepted,
       1,

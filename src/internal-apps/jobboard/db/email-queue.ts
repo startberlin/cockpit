@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lte, sql } from "drizzle-orm";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { z } from "zod";
 import { user } from "@/db/schema/auth";
@@ -172,11 +172,16 @@ export function createJobboardEmailQueue<
     return result.status === "exhausted" ? "exhausted" : "pending";
   }
 
-  async function nextActionAt(): Promise<number | null> {
+  async function nextActionAt(after?: Date): Promise<number | null> {
     const [next] = await db
       .select({ due: notification.emailNextActionAt })
       .from(notification)
-      .where(inArray(notification.emailStatus, ["pending", "sending"]))
+      .where(
+        and(
+          inArray(notification.emailStatus, ["pending", "sending"]),
+          after && gt(notification.emailNextActionAt, after),
+        ),
+      )
       .orderBy(asc(notification.emailNextActionAt))
       .limit(1);
     return next?.due?.getTime() ?? null;

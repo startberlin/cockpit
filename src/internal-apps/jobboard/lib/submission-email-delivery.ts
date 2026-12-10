@@ -65,11 +65,12 @@ export async function drainSubmissionEmailQueue(queue: Queue, send: Send) {
   return totals;
 }
 
-export function nextSubmissionEmailWakeAt(
-  dueAt: number | null,
+export async function nextSubmissionEmailWakeAt(
+  queue: Pick<ReturnType<typeof createJobboardEmailQueue>, "nextActionAt">,
   totals: Awaited<ReturnType<typeof drainSubmissionEmailQueue>>,
   now = Date.now(),
 ) {
+  const dueAt = await queue.nextActionAt();
   if (dueAt === null) return null;
   let earliest = Math.max(dueAt, now);
   if (totals.throttled || totals.exhausted) {
@@ -85,6 +86,9 @@ export function nextSubmissionEmailWakeAt(
     if (overdue >= 15 * 60_000) interval = 15 * 60_000;
     else if (overdue >= 5 * 60_000) interval = 5 * 60_000;
     earliest = (Math.floor(now / interval) + 1) * interval;
+    // Another notification's retry or claim expiry can be due sooner.
+    const nextFuture = await queue.nextActionAt(new Date(now));
+    if (nextFuture !== null) earliest = Math.min(earliest, nextFuture);
   }
   // Use one event ID per future second. A full batch can still continue promptly.
   return (Math.floor(earliest / 1000) + 1) * 1000;

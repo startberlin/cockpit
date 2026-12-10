@@ -58,12 +58,21 @@ test("overlapping empty runs share one retry slot while an overdue row is locked
   );
   const hour = Date.UTC(2026, 11, 10, 12);
   const due = hour - 60 * 60_000;
+  let future: number | null = null;
+  const pending = {
+    nextActionAt: async (after?: Date) => (after ? future : due),
+  };
   for (const offset of [1, 59_000, 6 * 60_000, 14 * 60_000]) {
     assert.equal(
-      nextSubmissionEmailWakeAt(due, empty, hour + offset),
+      await nextSubmissionEmailWakeAt(pending, empty, hour + offset),
       hour + 15 * 60_000 + 1000,
     );
   }
+  future = hour + 2 * 60_000;
+  assert.equal(
+    await nextSubmissionEmailWakeAt(pending, empty, hour),
+    future + 1000,
+  );
 });
 
 test("records only aggregates in the workflow and handles disabled or empty queues", async () => {

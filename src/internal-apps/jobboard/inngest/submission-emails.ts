@@ -47,8 +47,8 @@ export const jobboardSubmissionEmails = inngest.createFunction(
         });
       }),
     );
-    const wakeAt = await step.run("find-next-submission-email", async () =>
-      nextSubmissionEmailWakeAt(await queue.nextActionAt(), totals),
+    const wakeAt = await step.run("find-next-submission-email", () =>
+      nextSubmissionEmailWakeAt(queue, totals),
     );
     if (wakeAt !== null) {
       await step.sendEvent("wake-remaining-submission-emails", {
