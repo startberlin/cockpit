@@ -1,0 +1,348 @@
+import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import type db from "@/db";
+import { readUserAuthority } from "@/db/authority";
+import { account, session, user } from "@/db/schema/auth";
+import {
+  userAccessGrant,
+  userOrganizationPosition,
+} from "@/db/schema/authority";
+import { usersToGroups } from "@/db/schema/group";
+import {
+  LIVE_TENURE_STATUSES,
+  legalMembership,
+} from "@/db/schema/legal-membership";
+import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
+import { profileReinvitation as invitation } from "@/db/schema/profile-reinvitation";
+import { writeAuditLog } from "@/lib/audit-log";
+import {
+  type WelcomeProfile,
+  WorkspaceAddressTaken,
+} from "@/lib/google-workspace/welcome";
+import { newId } from "@/lib/id";
+import { evaluateAuth } from "@/lib/permissions/evaluate";
+import {
+  isFormerProfile,
+  type ReinviteProfileInput,
+} from "@/lib/profile-reinvitation";
+
+type Database = typeof db;
+type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
+export class ReinvitationConflict extends Error {}
+
+export async function getDepartureState(
+  store: Pick<Database, "query">,
+  userId: string,
+  email: string | null,
+) {
+  const [open, lastDeparture, tenure] = await Promise.all([
+    store.query.membershipTransitionRequest.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(transition.userId, userId),
+        inArray(transition.status, ["pending", "acknowledged"]),
+      ),
+    }),
+    store.query.membershipTransitionRequest.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(transition.userId, userId),
+        eq(transition.status, "executed"),
+        inArray(transition.type, ["cancellation", "alumni_request"]),
+      ),
+      orderBy: [desc(transition.requestedAt), desc(transition.id)],
+    }),
+    store.query.legalMembership.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(legalMembership.userId, userId),
+        inArray(legalMembership.status, LIVE_TENURE_STATUSES),
+      ),
+    }),
+  ]);
+  let blocked: string | null = null;
+  if (open || (lastDeparture && email))
+    blocked =
+      "Wait for offboarding to finish, including the scheduled Workspace deletion.";
+  else if (tenure)
+    blocked = "This profile already has an open legal membership.";
+  return { departureId: lastDeparture?.id ?? null, blocked };
+}
+
+export async function lockInvitationAddresses(tx: Tx, addresses: string[]) {
+  // Coordinate normal account creation and reservations before either profile
+  // has an email. Sorted locks also cover competing private addresses.
+  const keys = [
+    ...new Set(addresses.map((email) => email.trim().toLowerCase())),
+  ].sort();
+  for (const key of keys)
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
+    );
+}
+
+export async function findReservedAddress(tx: Tx, addresses: string[]) {
+  return tx.query.profileReinvitation.findFirst({
+    columns: { id: true },
+    where: or(
+      inArray(invitation.companyEmail, addresses),
+      inArray(invitation.personalEmail, addresses),
+    ),
+  });
+}
+
+export async function otherProfileUsesAddress(
+  tx: Tx,
+  exceptUserId: string,
+  addresses: string[],
+) {
+  return tx.query.user.findFirst({
+    columns: { id: true },
+    where: and(
+      ne(user.id, exceptUserId),
+      or(
+        inArray(sql`lower(trim(${user.email}))`, addresses),
+        inArray(sql`lower(trim(${user.personalEmail}))`, addresses),
+        inArray(sql`lower(trim(${user.eventInviteEmail}))`, addresses),
+      ),
+    ),
+  });
+}
+
+async function lockProfile(tx: Tx, userId: string) {
+  const [profile] = await tx
+    .select()
+    .from(user)
+    .where(eq(user.id, userId))
+    .for("update");
+  if (!profile) throw new ReinvitationConflict("Profile not found.");
+  return profile;
+}
+
+async function checkFormerProfile(
+  tx: Tx,
+  profile: typeof user.$inferSelect,
+  input: ReinviteProfileInput,
+) {
+  if (!isFormerProfile(profile))
+    throw new ReinvitationConflict("Only a former profile can be reinvited.");
+  const { blocked, departureId } = await getDepartureState(
+    tx,
+    profile.id,
+    profile.email,
+  );
+  if (blocked) throw new ReinvitationConflict(blocked);
+  if (departureId !== input.departureId)
+    throw new ReinvitationConflict(
+      "The profile changed. Reopen the invitation.",
+    );
+  if (profile.email && profile.email.toLowerCase() !== input.companyEmail) {
+    throw new ReinvitationConflict(
+      "Use the existing START address, or finish offboarding it first.",
+    );
+  }
+}
+
+export async function reserveReinvitation(
+  store: Database,
+  input: ReinviteProfileInput,
+  actor: { id: string; name: string },
+) {
+  return store.transaction(async (tx) => {
+    const addresses = [input.companyEmail, input.personalEmail];
+    await lockInvitationAddresses(tx, addresses);
+    const profile = await lockProfile(tx, input.userId);
+    const existing = await tx.query.profileReinvitation.findFirst({
+      where: eq(invitation.userId, profile.id),
+    });
+    if (existing) {
+      if (
+        existing.companyEmail !== input.companyEmail ||
+        existing.personalEmail !== input.personalEmail
+      )
+        throw new ReinvitationConflict(
+          "A different invitation is already in progress for this profile.",
+        );
+      return existing.id;
+    }
+    await checkFormerProfile(tx, profile, input);
+    if (
+      (await otherProfileUsesAddress(tx, profile.id, addresses)) ||
+      (await findReservedAddress(tx, addresses))
+    )
+      throw new ReinvitationConflict(
+        "An address belongs to another Cockpit profile or pending invitation.",
+      );
+
+    const id = newId("profileReinvitation");
+    await tx.insert(invitation).values({
+      id,
+      userId: profile.id,
+      companyEmail: input.companyEmail,
+      personalEmail: input.personalEmail,
+    });
+    await writeAuditLog(
+      {
+        category: "user",
+        eventType: "user.reinvitation_requested",
+        actor,
+        subject: { id: profile.id, name: profile.name },
+        metadata: { invitationId: id, targetStatus: "supporting_alumni" },
+      },
+      tx,
+    );
+    return id;
+  });
+}
+
+export async function prepareReinvitation(
+  store: Database,
+  input: ReinviteProfileInput,
+  invitationId: string,
+  actorId: string,
+  workspace: {
+    exists: (key: string) => Promise<boolean>;
+    provision: (profile: WelcomeProfile, id: string) => Promise<string>;
+  },
+) {
+  return store.transaction(async (tx) => {
+    const addresses = [input.companyEmail, input.personalEmail];
+    await lockInvitationAddresses(tx, addresses);
+    const profile = await lockProfile(tx, input.userId);
+    const [actor, target] = await Promise.all([
+      readUserAuthority(actorId, tx),
+      readUserAuthority(profile.id, tx),
+    ]);
+    if (
+      !actor ||
+      !evaluateAuth(actor, "user.reinvite", { recoveryTarget: target })
+    ) {
+      throw new ReinvitationConflict(
+        "You are not authorized to reinvite this profile.",
+      );
+    }
+    const current = await tx.query.profileReinvitation.findFirst({
+      where: and(
+        eq(invitation.id, invitationId),
+        eq(invitation.userId, profile.id),
+      ),
+    });
+    if (!current)
+      return { error: "This invitation has closed. Refresh the profile." };
+    if (
+      current.stage === "sending_signin" ||
+      current.stage === "sending_access"
+    )
+      return {
+        error:
+          "Delivery is in progress or awaiting review. Check the original delivery before retrying.",
+      };
+    if (current.stage !== "reserved") {
+      if (
+        profile.status !== "supporting_alumni" ||
+        profile.email !== current.companyEmail ||
+        profile.personalEmail !== current.personalEmail
+      )
+        return {
+          error:
+            "This profile has changed. Check the confirmed addresses before continuing.",
+        };
+      return { error: null };
+    }
+
+    await checkFormerProfile(tx, profile, input);
+    const linked = await tx
+      .select({ id: account.accountId })
+      .from(account)
+      .where(
+        and(eq(account.userId, profile.id), eq(account.providerId, "google")),
+      );
+    const conflict = async (message: string) => {
+      await tx.delete(invitation).where(eq(invitation.id, invitationId));
+      return { error: message };
+    };
+    if (await otherProfileUsesAddress(tx, profile.id, addresses))
+      return conflict("An address now belongs to another Cockpit profile.");
+    for (const link of linked) {
+      if (await workspace.exists(link.id))
+        return conflict(
+          "The previous Google identity still exists. Finish offboarding it first.",
+        );
+    }
+
+    let workspaceId: string;
+    try {
+      workspaceId = await workspace.provision(
+        {
+          ...current,
+          firstName: profile.firstName,
+          lastName: profile.lastName,
+        },
+        invitationId,
+      );
+    } catch (error) {
+      if (error instanceof WorkspaceAddressTaken)
+        return conflict(error.message);
+      throw error; // Keep the reservation. A retry can recover a marked Google account.
+    }
+    const otherOwner = await tx.query.account.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(account.providerId, "google"),
+        eq(account.accountId, workspaceId),
+        ne(account.userId, profile.id),
+      ),
+    });
+    if (otherOwner)
+      throw new ReinvitationConflict(
+        "This Google identity is linked to another Cockpit profile.",
+      );
+
+    await tx
+      .delete(session)
+      .where(
+        or(
+          eq(session.userId, profile.id),
+          eq(session.impersonatedBy, profile.id),
+        ),
+      );
+    await tx.delete(account).where(eq(account.userId, profile.id));
+    await tx
+      .delete(userAccessGrant)
+      .where(eq(userAccessGrant.userId, profile.id));
+    await tx
+      .delete(userOrganizationPosition)
+      .where(eq(userOrganizationPosition.userId, profile.id));
+    await tx.delete(usersToGroups).where(eq(usersToGroups.userId, profile.id));
+    await tx
+      .update(user)
+      .set({
+        email: current.companyEmail,
+        personalEmail: current.personalEmail,
+        emailVerified: false,
+        status: "supporting_alumni",
+        department: null,
+        participationPausedAt: null,
+        image: null,
+        phone: null,
+        birthDate: null,
+        street: null,
+        city: null,
+        zip: null,
+        state: null,
+        country: null,
+        eventEmailPreference: null,
+        eventInviteEmail: null,
+        dataLastConfirmedAt: null,
+        gocardlessMandateId: null,
+        gocardlessCustomerId: null,
+        gocardlessSetupSessionId: null,
+        gocardlessBillingRequestId: null,
+      })
+      .where(eq(user.id, profile.id));
+    await tx
+      .update(invitation)
+      .set({ workspaceId, stage: "ready" })
+      .where(eq(invitation.id, invitationId));
+    return { error: null };
+  });
+}

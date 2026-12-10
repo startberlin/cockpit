@@ -57,8 +57,11 @@ function isDepartmentLeadOrgPosition(
   return isDepartmentLeadPosition(position);
 }
 
-async function findAuthorityUserById(userId: string) {
-  return db.query.user.findFirst({
+async function findAuthorityUserById(
+  userId: string,
+  store: Pick<typeof db, "query"> = db,
+) {
+  return store.query.user.findFirst({
     where: (users, { eq }) => eq(users.id, userId),
     columns: {
       id: true,
@@ -121,17 +124,17 @@ function mapAuthorityUser(authorityUser: AuthorityUserRow): UserAuthority {
   };
 }
 
-// Per-request deduplication only — not a persistent cache
-export const getUserAuthority = cache(
-  async (userId: string): Promise<UserAuthority | null> => {
-    const authorityUser = await findAuthorityUserById(userId);
+export async function readUserAuthority(
+  userId: string,
+  store: Pick<typeof db, "query"> = db,
+): Promise<UserAuthority | null> {
+  const row = await findAuthorityUserById(userId, store);
+  return row ? mapAuthorityUser(row) : null;
+}
 
-    if (!authorityUser) {
-      return null;
-    }
-
-    return mapAuthorityUser(authorityUser);
-  },
+// Per-request deduplication only. Mutations can read authority inside a transaction.
+export const getUserAuthority = cache((userId: string) =>
+  readUserAuthority(userId),
 );
 
 export async function getAllUserAuthorities(): Promise<UserAuthority[]> {

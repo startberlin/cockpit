@@ -1,9 +1,14 @@
 import { PeopleStatusBadge } from "@/components/people-status-badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
+import db from "@/db";
 import { getUserDetails } from "@/db/people";
+import { getDepartureState } from "@/db/profile-reinvitation";
 import type { LegalMembershipState } from "@/db/schema/auth";
 import { DEPARTMENT_NAMES } from "@/lib/departments";
+import { generateCompanyEmail } from "@/lib/google-workspace/email";
+import { can } from "@/lib/permissions/server";
+import { isFormerProfile } from "@/lib/profile-reinvitation";
 import { getPeopleStatus } from "@/lib/user-status";
 import { MemberHeaderMenu } from "./member-header-menu";
 
@@ -22,6 +27,41 @@ export async function MemberHeader({
 
   if (!user) {
     return null;
+  }
+
+  let reinvitation = null;
+  const former = isFormerProfile(user);
+  if (
+    (former || user.status === "supporting_alumni") &&
+    (await can("user.reinvite", { id: userId }))
+  ) {
+    const pending = await db.query.profileReinvitation.findFirst({
+      where: (i, { eq }) => eq(i.userId, userId),
+    });
+    if (pending || former) {
+      const departure = await getDepartureState(
+        db,
+        userId,
+        former ? user.email : null,
+      );
+      const sending =
+        pending?.stage === "sending_signin" ||
+        pending?.stage === "sending_access";
+      reinvitation = {
+        userId,
+        name: `${user.firstName} ${user.lastName}`,
+        departureId: departure.departureId,
+        companyEmail:
+          pending?.companyEmail ??
+          user.email ??
+          generateCompanyEmail(user.firstName, user.lastName),
+        personalEmail: pending?.personalEmail ?? user.personalEmail ?? "",
+        pending: Boolean(pending),
+        blocked: sending
+          ? "A welcome message is in delivery. If this persists, check its delivery record before taking further action."
+          : departure.blocked,
+      };
+    }
   }
 
   const initials =
@@ -65,9 +105,14 @@ export async function MemberHeader({
         </div>
       </div>
 
-      {canImpersonate && (
+      {(canImpersonate || reinvitation) && (
         <div className="absolute right-0 top-0">
-          <MemberHeaderMenu userId={userId} userEmail={user.email ?? ""} />
+          <MemberHeaderMenu
+            userId={userId}
+            userEmail={user.email ?? ""}
+            canImpersonate={canImpersonate}
+            reinvitation={reinvitation}
+          />
         </div>
       )}
     </div>

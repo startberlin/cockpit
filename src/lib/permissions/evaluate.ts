@@ -61,6 +61,7 @@ export type GroupScopedAction =
   | "group.export_phone";
 
 const recoveryActions = [
+  "user.reinvite",
   "user.personal_email.change",
   "user.password.reset",
 ] as const;

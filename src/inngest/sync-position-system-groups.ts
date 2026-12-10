@@ -1,6 +1,7 @@
 import "server-only";
 
 import db from "@/db";
+import { currentSystemGroupMembership } from "@/db/current-group-membership";
 import {
   addGroupMember,
   createGoogleGroup,
@@ -11,7 +12,6 @@ import {
   getAllSystemGroups,
   getEnvEmailPrefix,
   getSystemGroupBySlug,
-  getSystemGroupsForUser,
 } from "@/lib/groups/system-groups";
 import { events, inngest } from "@/lib/inngest";
 import { syncGroupMembership } from "./lib/sync-group-membership";
@@ -44,63 +44,35 @@ export const syncPositionSystemGroupsWorkflow = inngest.createFunction(
   async ({ event, step }) => {
     const { userId } = event.data;
 
-    const { positions, user, batches } = await step.run(
-      "load-data",
-      async () => {
-        const [positionRows, userRecord, batchRows] = await Promise.all([
-          db.query.userOrganizationPosition.findMany({
-            where: (p, { eq }) => eq(p.userId, userId),
-            columns: { position: true, scope: true, department: true },
-          }),
-          db.query.user.findFirst({
-            where: (u, { eq }) => eq(u.id, userId),
-            columns: {
-              email: true,
-              status: true,
-              department: true,
-              batchNumber: true,
-            },
-            with: { accessGrants: { columns: { grant: true } } },
-          }),
-          db.query.batch.findMany({ columns: { number: true } }),
-        ]);
-        return {
-          positions: positionRows,
-          user: userRecord,
-          batches: batchRows,
-        };
-      },
-    );
-
+    const { user, batches } = await step.run("load-data", async () => {
+      const [user, batches] = await Promise.all([
+        db.query.user.findFirst({
+          where: (u, { eq }) => eq(u.id, userId),
+          columns: { email: true },
+        }),
+        db.query.batch.findMany({ columns: { number: true } }),
+      ]);
+      return { user, batches };
+    });
     if (!user?.email) return { skipped: true };
-
     const { email } = user;
-    const grants = user.accessGrants.map((g) => g.grant);
-    const expectedGroupEmails = new Set(
-      getSystemGroupsForUser(
-        {
-          id: userId,
-          status: user.status,
-          department: user.department,
-          batchNumber: user.batchNumber,
-          grants,
-        },
-        positions,
-        batches,
-      ).map((g) => g.googleGroupEmail),
-    );
-
     const allGroups = getAllSystemGroups(batches);
 
     for (const group of allGroups) {
-      await step.run(`sync-${group.slug}`, () =>
-        syncGroupMembership(
-          group.googleGroupEmail,
-          expectedGroupEmails.has(group.googleGroupEmail),
+      await step.run(`sync-${group.slug}`, async () => {
+        const member = await currentSystemGroupMembership(
+          userId,
           email,
-          googleDeps,
-        ),
-      );
+          group.slug,
+        );
+        if (member !== null)
+          await syncGroupMembership(
+            group.googleGroupEmail,
+            member,
+            email,
+            googleDeps,
+          );
+      });
     }
 
     return { synced: true };

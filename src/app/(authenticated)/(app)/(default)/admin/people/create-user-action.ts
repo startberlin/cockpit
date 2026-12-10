@@ -1,8 +1,12 @@
 "use server";
 
-import { eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { after } from "next/server";
 import db from "@/db";
+import {
+  findReservedAddress,
+  lockInvitationAddresses,
+} from "@/db/profile-reinvitation";
 import { user as userTable } from "@/db/schema/auth";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -38,45 +42,74 @@ export const createUserAction = actionClient
       );
     }
 
-    const [existingDbUser] = await db
-      .select({ id: userTable.id })
-      .from(userTable)
-      .where(eq(userTable.email, companyEmail))
-      .limit(1);
+    const { subjectId, existingDbUser } = await db.transaction(async (tx) => {
+      const addresses = [companyEmail, personalEmail].map((email) =>
+        email.trim().toLowerCase(),
+      );
+      await lockInvitationAddresses(tx, addresses);
+      if (await findReservedAddress(tx, addresses))
+        throw new Error("An address is reserved for a profile reinvitation.");
+      const [existingDbUser] = await tx
+        .select({
+          id: userTable.id,
+          status: userTable.status,
+          email: userTable.email,
+          personalEmail: userTable.personalEmail,
+          firstName: userTable.firstName,
+          lastName: userTable.lastName,
+          legalMembershipState: userTable.legalMembershipState,
+        })
+        .from(userTable)
+        .where(sql`lower(${userTable.email}) = ${companyEmail.toLowerCase()}`)
+        .limit(1);
 
-    const provisionalSubjectId = existingDbUser?.id ?? newId("user");
+      if (existingDbUser && existingDbUser.email !== companyEmail)
+        throw new Error("A Cockpit profile already uses this START address.");
+      if (
+        (existingDbUser?.status === "alumni" ||
+          existingDbUser?.status === "cancelled") &&
+        (existingDbUser.status !== status ||
+          existingDbUser.legalMembershipState === "former_member" ||
+          existingDbUser.personalEmail !== personalEmail ||
+          existingDbUser.firstName !== firstName ||
+          existingDbUser.lastName !== lastName)
+      )
+        throw new Error("Reinvite this person from their existing profile.");
 
-    const [upsertedUser] = await db
-      .insert(userTable)
-      .values({
-        id: provisionalSubjectId,
-        email: companyEmail,
-        firstName,
-        lastName,
-        personalEmail,
-        name: `${firstName} ${lastName}`,
-        ...(batchNumber != null ? { batchNumber } : {}),
-        department: department ?? null,
-        status: status ?? "onboarding",
-      })
-      .onConflictDoUpdate({
-        target: userTable.email,
-        set: {
+      const provisionalSubjectId = existingDbUser?.id ?? newId("user");
+
+      const [upsertedUser] = await tx
+        .insert(userTable)
+        .values({
+          id: provisionalSubjectId,
+          email: companyEmail,
           firstName,
           lastName,
           personalEmail,
+          name: `${firstName} ${lastName}`,
           ...(batchNumber != null ? { batchNumber } : {}),
           department: department ?? null,
           status: status ?? "onboarding",
-        },
-      })
-      .returning({ id: userTable.id });
+        })
+        .onConflictDoUpdate({
+          target: userTable.email,
+          set: {
+            firstName,
+            lastName,
+            personalEmail,
+            ...(batchNumber != null ? { batchNumber } : {}),
+            department: department ?? null,
+            status: status ?? "onboarding",
+          },
+        })
+        .returning({ id: userTable.id });
 
-    const subjectId = upsertedUser?.id ?? provisionalSubjectId;
+      return { subjectId: upsertedUser.id, existingDbUser };
+    });
 
     await inngest.send({
       name: events.userCreated.name,
-      data: parsedInput,
+      data: { ...parsedInput, userId: subjectId },
     });
 
     await writeAuditLog({

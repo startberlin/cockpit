@@ -17,7 +17,7 @@ export interface WorkspaceUserCandidate {
   creationTime: string | null;
 }
 
-function getDirectoryClient() {
+export function getDirectoryClient() {
   return google.admin({
     auth: createGoogleAuth(DIRECTORY_SCOPE),
     version: "directory_v1",
@@ -60,10 +60,13 @@ export async function getWorkspaceUser(
   const admin = getDirectoryClient();
 
   try {
-    const res = await admin.users.get({
-      projection: "basic",
-      userKey,
-    });
+    const res = await admin.users.get(
+      {
+        projection: "basic",
+        userKey,
+      },
+      { timeout: 15_000 },
+    );
 
     return toCandidate(res.data);
   } catch (error) {
@@ -127,10 +130,13 @@ export async function suspendWorkspaceUser(email: string): Promise<void> {
 
   const admin = getDirectoryClient();
 
-  await admin.users.update({
-    userKey: email,
-    requestBody: { suspended: true },
-  });
+  await admin.users.update(
+    {
+      userKey: email,
+      requestBody: { suspended: true },
+    },
+    { timeout: 15_000 },
+  );
 }
 
 export async function deleteWorkspaceUser(email: string): Promise<void> {
@@ -144,7 +150,7 @@ export async function deleteWorkspaceUser(email: string): Promise<void> {
   const admin = getDirectoryClient();
 
   try {
-    await admin.users.delete({ userKey: email });
+    await admin.users.delete({ userKey: email }, { timeout: 15_000 });
   } catch (error) {
     if (error instanceof Common.GaxiosError && error.response?.status === 404) {
       return;

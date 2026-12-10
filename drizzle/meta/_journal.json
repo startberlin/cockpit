@@ -456,6 +456,13 @@
       "when": 1795013500617,
       "tag": "0064_jobboard_notification_email_outbox",
       "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1796910888450,
+      "tag": "0065_profile_reinvitation",
+      "breakpoints": true
     }
   ]
 }

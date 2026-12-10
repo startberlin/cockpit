@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import db from "@/db";
 import {
   getApprovalRecipients,
@@ -8,6 +8,13 @@ import {
 import { session, user } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import { membershipTransitionRequest } from "@/db/schema/membership-transition-request";
+import { profileReinvitation } from "@/db/schema/profile-reinvitation";
+import {
+  finishWorkspaceDeparture,
+  isOpenTransition,
+  lockOpenDeparture,
+  suspendDepartingAccount,
+} from "@/db/workspace-offboarding";
 import MembershipCancellationAcknowledgementNeededEmail from "@/emails/membership/cancellation/membership-cancellation-acknowledgement-needed";
 import MembershipCancelledEmail from "@/emails/membership/cancellation/membership-cancelled";
 import MembershipTerminationFyiEmail from "@/emails/membership/cancellation/membership-termination-fyi";
@@ -18,6 +25,7 @@ import { sendEmail } from "@/lib/email";
 import { cancelMembershipMandate } from "@/lib/gocardless/membership-cancellation";
 import {
   deleteWorkspaceUser,
+  getWorkspaceUser,
   suspendWorkspaceUser,
 } from "@/lib/google-workspace/directory";
 import { events, inngest } from "@/lib/inngest";
@@ -30,6 +38,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
   {
     id: "membership-cancellation-workflow",
     name: "Membership Cancellation Workflow",
+    idempotency: "event.data.transitionRequestId",
     triggers: [{ event: events.cancellationRequested }],
     cancelOn: [
       {
@@ -44,6 +53,8 @@ export const membershipCancellationWorkflow = inngest.createFunction(
 
     // Step 1: Read and cache user data before any mutations.
     const userData = await step.run("read-user-data", async () => {
+      if (!(await isOpenTransition(db, userId, transitionRequestId)))
+        return null;
       const userRecord = await db.query.user.findFirst({
         where: (u, { eq: eqFn }) => eqFn(u.id, userId),
         columns: {
@@ -84,6 +95,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
         legalMembershipId: lm?.id ?? null,
       };
     });
+    if (!userData) return;
 
     const { startEmail, mandateId, personalEmail } = userData;
 
@@ -95,6 +107,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
       const sendAckEmails = async (
         opts: { isReminder: boolean } = { isReminder: false },
       ) => {
+        if (!(await isOpenTransition(db, userId, transitionRequestId))) return;
         const positions = await getPositionAssignments();
         const recipients = getApprovalRecipients(
           positions,
@@ -169,6 +182,10 @@ export const membershipCancellationWorkflow = inngest.createFunction(
     // Step 3: Atomic cancellation transaction.
     await step.run("execute-cancellation-transaction", async () => {
       await db.transaction(async (tx) => {
+        await lockOpenDeparture(tx, userId, transitionRequestId);
+        await tx
+          .delete(profileReinvitation)
+          .where(eq(profileReinvitation.userId, userId));
         if (userData.legalMembershipId) {
           await tx
             .update(legalMembership)
@@ -212,11 +229,22 @@ export const membershipCancellationWorkflow = inngest.createFunction(
     });
 
     // Step 4: Suspend Google Workspace account.
-    if (startEmail) {
-      await step.run("suspend-google-account", async () => {
-        await suspendWorkspaceUser(startEmail);
-      });
-    }
+    const departure = {
+      userId,
+      transitionRequestId,
+      startEmail,
+      status: "cancelled" as const,
+    };
+    const suspended = departure.startEmail
+      ? await step.run("suspend-google-account", () =>
+          suspendDepartingAccount(
+            db,
+            departure,
+            getWorkspaceUser,
+            suspendWorkspaceUser,
+          ),
+        )
+      : null;
 
     // Step 5: Cancel GoCardless mandate.
     if (mandateId) {
@@ -228,8 +256,11 @@ export const membershipCancellationWorkflow = inngest.createFunction(
             gocardlessMandateId: null,
             gocardlessCustomerId: null,
             gocardlessSetupSessionId: null,
+            gocardlessBillingRequestId: null,
           })
-          .where(eq(user.id, userId));
+          .where(
+            and(eq(user.id, userId), eq(user.gocardlessMandateId, mandateId)),
+          );
       });
     }
 
@@ -373,41 +404,54 @@ export const membershipCancellationWorkflow = inngest.createFunction(
 
     // Step 11: Erase personal data and mark request executed.
     await step.run("erase-personal-data", async () => {
-      await db
-        .update(user)
-        .set({
-          personalEmail: null,
-          phone: null,
-          street: null,
-          city: null,
-          state: null,
-          zip: null,
-          country: null,
-          birthDate: null,
-          department: null,
-          memberSinceDate: null,
-        })
-        .where(eq(user.id, userId));
+      await db.transaction(async (tx) => {
+        const request = await lockOpenDeparture(
+          tx,
+          userId,
+          transitionRequestId,
+          true,
+        );
+        if (request.status === "executed") return;
+        await tx
+          .update(user)
+          .set({
+            personalEmail: null,
+            phone: null,
+            street: null,
+            city: null,
+            state: null,
+            zip: null,
+            country: null,
+            birthDate: null,
+            department: null,
+            memberSinceDate: null,
+          })
+          .where(eq(user.id, userId));
 
-      await db
-        .update(membershipTransitionRequest)
-        .set({ status: "executed" })
-        .where(eq(membershipTransitionRequest.id, transitionRequestId));
+        await tx
+          .update(membershipTransitionRequest)
+          .set({ status: "executed" })
+          .where(eq(membershipTransitionRequest.id, transitionRequestId));
+      });
     });
 
     // Step 12: Wait 7 days before hard-deleting the workspace account.
     await step.sleep("wait-7d-before-deletion", "7d");
 
     // Step 13: Hard-delete Google Workspace account.
-    if (startEmail) {
-      await step.run("hard-delete-google-account", async () => {
-        await deleteWorkspaceUser(startEmail);
-      });
+    if (departure.startEmail) {
+      await step.run("hard-delete-google-account", () =>
+        finishWorkspaceDeparture(db, departure, {
+          workspaceId: suspended?.workspaceId,
+          lookup: getWorkspaceUser,
+          remove: deleteWorkspaceUser,
+        }),
+      );
     }
 
-    // Step 14: Null the start (START Berlin) email.
-    await step.run("null-start-email", async () => {
-      await db.update(user).set({ email: null }).where(eq(user.id, userId));
-    });
+    // Also finishes runs that already checkpointed the old deletion step.
+    await step.run("null-start-email", () =>
+      finishWorkspaceDeparture(db, departure),
+    );
   },
 );

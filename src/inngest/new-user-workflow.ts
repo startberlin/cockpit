@@ -1,15 +1,18 @@
-import { Common, google } from "googleapis";
+import { and, eq } from "drizzle-orm";
 import { NonRetriableError } from "inngest";
 import db from "@/db";
 import { user as userTable } from "@/db/schema/auth";
-import SignInInstructionsEmail from "@/emails/auth/signin-instructions";
-import StartCockpitEnabledEmail from "@/emails/auth/start-cockpit-enabled";
-import { env } from "@/env";
+import {
+  cockpitAccessMessage,
+  signInMessage,
+} from "@/emails/auth/welcome-messages";
 import { writeAuditLog } from "@/lib/audit-log";
-import { generateRandomPassword } from "@/lib/crypto";
 import { sendEmail } from "@/lib/email";
-import { createGoogleAuth } from "@/lib/google-auth";
-import { newId } from "@/lib/id";
+import {
+  createWelcomeAccount,
+  setWelcomePassword,
+  WorkspaceAddressTaken,
+} from "@/lib/google-workspace/welcome";
 import { events, inngest } from "@/lib/inngest";
 import { track } from "@/lib/posthog-server";
 
@@ -30,113 +33,48 @@ export const onboardNewUserWorkflow = inngest.createFunction(
       status,
     } = event.data;
 
+    const profile = { firstName, lastName, personalEmail, companyEmail };
+    // The creation action reserves the local row before publishing this event.
+    // A replay must never upsert over a later owner of the same address.
+    const loadTarget = async () => {
+      const row = await db.query.user.findFirst({
+        columns: { id: true },
+        where: and(
+          eq(userTable.email, companyEmail),
+          eq(userTable.personalEmail, personalEmail),
+          event.data.userId ? eq(userTable.id, event.data.userId) : undefined,
+        ),
+      });
+      if (!row)
+        throw new NonRetriableError(
+          "The invitation's Cockpit profile has changed.",
+        );
+      return row;
+    };
     const googleUser = await step.run("create-google-user", async () => {
-      if (env.DISABLE_GOOGLE_WORKSPACE) {
-        console.warn(
-          `[google-workspace disabled] would have provisioned ${companyEmail}`,
-        );
-      } else {
-        const auth = createGoogleAuth(
-          "https://www.googleapis.com/auth/admin.directory.user",
-        );
-
-        const admin = google.admin({
-          auth,
-          version: "directory_v1",
-        });
-
-        try {
-          const res = await admin.users.insert({
-            requestBody: {
-              name: { givenName: firstName, familyName: lastName },
-              primaryEmail: companyEmail,
-              recoveryEmail: personalEmail,
-              // Initial password is discarded — rotated in the email step after the sleep
-              password: generateRandomPassword(),
-              changePasswordAtNextLogin: true,
-            },
-          });
-
-          if (!res.ok) {
-            throw new Error(`Failed to create user: ${res.statusText}.`);
-          }
-        } catch (error) {
-          if (
-            error instanceof Common.GaxiosError &&
-            error.message === "Entity already exists."
-          ) {
-            throw new NonRetriableError(
-              `${companyEmail} already exists in Google Workspace. Import that Workspace user instead.`,
-            );
-          }
-
-          throw error;
-        }
+      await loadTarget();
+      try {
+        const workspaceId = await createWelcomeAccount(profile);
+        return { companyEmail, personalEmail, workspaceId };
+      } catch (error) {
+        if (error instanceof WorkspaceAddressTaken)
+          throw new NonRetriableError(error.message);
+        throw error;
       }
-
-      return { companyEmail, personalEmail };
     });
 
     await step.sleep("wait-for-google-account-ready", "5m");
 
     await step.run("send-signin-instructions-email", async () => {
-      // Generate password locally — never returned so it never enters run history
-      const password = generateRandomPassword();
-
-      if (!env.DISABLE_GOOGLE_WORKSPACE) {
-        const auth = createGoogleAuth(
-          "https://www.googleapis.com/auth/admin.directory.user",
-        );
-        const admin = google.admin({ auth, version: "directory_v1" });
-        await admin.users.update({
-          userKey: googleUser.companyEmail,
-          requestBody: { password, changePasswordAtNextLogin: true },
-        });
-      }
-
-      await sendEmail({
-        from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-        to: googleUser.personalEmail,
-        subject: "Welcome to START Berlin — your sign-in details",
-        react: SignInInstructionsEmail({
-          firstName,
-          companyEmail: googleUser.companyEmail,
-          initialPassword: password,
-        }),
-      });
+      await loadTarget();
+      // Runs started before immutable IDs were checkpointed have only the email.
+      const password = await setWelcomePassword(
+        googleUser.workspaceId ?? googleUser.companyEmail,
+      );
+      await sendEmail(signInMessage(profile, password));
     });
 
-    const dbUser = await step.run("insert-db-user", async () => {
-      // Convert empty string to null for the database enum
-      const departmentValue = department || null;
-
-      const [row] = await db
-        .insert(userTable)
-        .values({
-          id: newId("user"),
-          email: companyEmail,
-          firstName,
-          lastName,
-          personalEmail,
-          name: `${firstName} ${lastName}`,
-          ...(batchNumber != null ? { batchNumber } : {}),
-          department: departmentValue,
-          status: status ?? "onboarding",
-        })
-        .onConflictDoUpdate({
-          target: userTable.email,
-          set: {
-            firstName,
-            lastName,
-            personalEmail,
-            ...(batchNumber != null ? { batchNumber } : {}),
-            department: departmentValue,
-            status: status ?? "onboarding",
-          },
-        })
-        .returning({ id: userTable.id });
-      return row;
-    });
+    const dbUser = await step.run("insert-db-user", loadTarget);
 
     await step.sendEvent("trigger-group-reconciliation", {
       name: events.cockpitUserUpdated.name,
@@ -170,12 +108,7 @@ export const onboardNewUserWorkflow = inngest.createFunction(
     });
 
     await step.run("send-cockpit-access-email", async () => {
-      await sendEmail({
-        from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-        to: companyEmail,
-        subject: "Your START Cockpit access is ready",
-        react: StartCockpitEnabledEmail({ firstName }),
-      });
+      await sendEmail(cockpitAccessMessage(profile));
     });
 
     await step.run("capture-analytics-welcome-email", async () => {

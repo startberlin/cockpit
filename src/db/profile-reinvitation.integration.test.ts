@@ -1,0 +1,913 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { it } from "node:test";
+import { SESv2ServiceException } from "@aws-sdk/client-sesv2";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Common } from "googleapis";
+import { Pool } from "pg";
+import type { ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { z } from "zod";
+import type { ReinviteProfileInput } from "@/lib/profile-reinvitation";
+import { schema } from "./schema";
+
+const connectionString = process.env.REINVITE_TEST_DATABASE_URL;
+const {
+  account,
+  auditLog,
+  batch,
+  group,
+  legalMembership,
+  membershipApplication,
+  membershipPayments,
+  membershipTransitionRequest,
+  profileReinvitation,
+  session,
+  user,
+  userAccessGrant,
+  userOrganizationPosition,
+  usersToGroups,
+} = schema;
+
+it("reinvites the same former profile through the admin action and welcome workflow", {
+  skip: !connectionString,
+}, async (t) => {
+  assert.ok(connectionString);
+  const url = new URL(connectionString);
+  assert.ok(
+    ["localhost", "127.0.0.1"].includes(url.hostname) &&
+      /^\/start_cockpit_reinvite_qa(?:_\d+)?$/.test(url.pathname),
+  );
+  const socket = url.searchParams.get("host");
+  if (socket)
+    assert.match(socket, /^\/private\/tmp\/start-cockpit-reinvite\.[\w]+$/);
+  process.env.NEXT_PUBLIC_COCKPIT_URL = "http://localhost:3000";
+  const pool = new Pool({ connectionString });
+  t.after(() => pool.end());
+  const db = drizzle(pool, { schema });
+  const run = randomUUID().slice(0, 8);
+  const uid = (name: string) => `qa-${run}-${name}`;
+  const events: Array<{
+    name: string;
+    data: { userId: string; invitationId: string };
+  }> = [];
+  const groupEvents: Array<{ name: string; data: unknown }> = [];
+  const messages: Array<{ to: string; subject: string }> = [];
+  const rotations: string[] = [];
+  let queueFails = false;
+  let insertResponseLost = false;
+  let emailFailure: "throttle" | "uncertain" | null = null;
+  let actorId = uid("admin");
+  const actor = () => db.query.user.findFirst({ where: eq(user.id, actorId) });
+  const defaults = {
+    firstName: "Fixture",
+    lastName: "Profile",
+    name: "Fixture Profile",
+  };
+  async function former(
+    name: string,
+    extra: Partial<typeof user.$inferInsert> = {},
+  ): Promise<ReinviteProfileInput> {
+    const userId = uid(name);
+    await db.insert(user).values({
+      ...defaults,
+      id: userId,
+      status: "cancelled",
+      legalMembershipState: "former_member",
+      ...extra,
+    });
+    return {
+      userId,
+      departureId: null,
+      personalEmail: `${userId}@example.invalid`,
+      companyEmail: `qa.${userId}@start-berlin.com`,
+      confirmed: true,
+    };
+  }
+
+  type External = {
+    id: string;
+    primaryEmail: string;
+    suspended?: boolean;
+    externalIds?: unknown;
+  };
+  const directory = new Map<string, External>();
+  const lookup = (key: string) =>
+    [...directory.values()].find(
+      (row) => row.id === key || row.primaryEmail === key,
+    );
+  const httpError = (status: number) =>
+    Object.assign(Object.create(Common.GaxiosError.prototype), {
+      message: "Synthetic response",
+      response: { status },
+    });
+  const users = {
+    get: async ({ userKey }: { userKey: string }) => {
+      const row = lookup(userKey);
+      if (!row) throw httpError(404);
+      return { data: row };
+    },
+    insert: async ({ requestBody }: { requestBody: External }) => {
+      if (lookup(requestBody.primaryEmail)) throw httpError(409);
+      const data = {
+        id: uid(`workspace-${directory.size}`),
+        primaryEmail: requestBody.primaryEmail,
+        externalIds: requestBody.externalIds,
+      };
+      directory.set(data.id, data);
+      if (insertResponseLost) {
+        insertResponseLost = false;
+        throw new Error("Lost Workspace acknowledgement");
+      }
+      return { data };
+    },
+    update: async ({ userKey }: { userKey: string }) => {
+      assert.ok(directory.has(userKey));
+      rotations.push(userKey);
+    },
+  };
+
+  const load = createRequire(import.meta.url);
+  const modules = load("node:module") as {
+    _load(request: string, parent: NodeModule, isMain: boolean): unknown;
+  };
+  const original = modules._load;
+  const stubs: Record<string, unknown> = {
+    "server-only": {},
+    "@/env": {
+      env: {
+        DISABLE_GOOGLE_WORKSPACE: false,
+        NEXT_PUBLIC_COCKPIT_URL: "http://localhost:3000",
+      },
+    },
+    "@/db": { __esModule: true, default: db },
+    "@/db/user": { getCurrentUser: actor },
+    "@/lib/auth": { auth: {} },
+    "@/lib/gocardless/membership-cancellation": {},
+    "@/lib/legal-documents/drive-archive": {},
+    "@/lib/google-workspace/directory": {
+      getDirectoryClient: () => ({ users }),
+      findWorkspaceUserByEmail: async (email: string) => lookup(email) ?? null,
+      getWorkspaceUser: async (key: string) => lookup(key) ?? null,
+    },
+    "@/lib/email": {
+      sendEmail: async (mail: { to: string; subject: string }) => {
+        messages.push({ to: mail.to, subject: mail.subject });
+      },
+      sendEmailOnce: async (mail: { to: string; subject: string }) => {
+        if (emailFailure === "throttle")
+          throw new SESv2ServiceException({
+            name: "TooManyRequestsException",
+            $fault: "client",
+            $metadata: { httpStatusCode: 429 },
+          });
+        messages.push({ to: mail.to, subject: mail.subject });
+        if (emailFailure === "uncertain")
+          throw new Error("Lost SES acknowledgement");
+        return "accepted";
+      },
+    },
+    "@/lib/action-client": {
+      actionClient: {
+        action: (handler: (arg: unknown) => unknown) => async () =>
+          handler({ ctx: { user: await actor() } }),
+        inputSchema: (input: z.ZodType) => ({
+          action:
+            (handler: (arg: unknown) => unknown) => async (data: unknown) =>
+              handler({
+                parsedInput: input.parse(data),
+                ctx: { user: await actor() },
+              }),
+        }),
+      },
+    },
+    "next/cache": { revalidatePath: () => {} },
+    "next/server": { after: () => {} },
+    "@/lib/posthog-server": { track: () => {} },
+  };
+  t.mock.method(globalThis, "fetch", () => {
+    throw new Error("Unexpected network request");
+  });
+  t.mock.method(
+    modules,
+    "_load",
+    (request: string, parent: NodeModule, isMain: boolean) =>
+      request === "./directory" && parent.path.endsWith("/lib/google-workspace")
+        ? stubs["@/lib/google-workspace/directory"]
+        : request === "." && parent.path.endsWith("/src/db")
+          ? stubs["@/db"]
+          : Object.hasOwn(stubs, request)
+            ? stubs[request]
+            : original.call(modules, request, parent, isMain),
+  );
+  const realEvents = (load("@/lib/inngest") as typeof import("@/lib/inngest"))
+    .events;
+  stubs["@/lib/inngest"] = {
+    events: realEvents,
+    inngest: {
+      send: async (event: (typeof events)[number]) => {
+        if (queueFails) throw new Error("Queue unavailable");
+        events.push(event);
+      },
+      createFunction: (_: unknown, handler: unknown) => handler,
+    },
+  };
+  const path = "@/app/(authenticated)/(app)/(default)/admin/people/[id]/";
+  const submit: (
+    input: ReinviteProfileInput,
+  ) => Promise<{ error: string | null }> = load(
+    `${path}reinvite-action`,
+  ).reinviteProfileAction;
+  const header: (props: {
+    userId: string;
+    canImpersonate: boolean;
+  }) => Promise<ReactElement> = load(`${path}member-header`).MemberHeader;
+  const workflow = load(
+    "@/inngest/profile-reinvitation",
+  ).profileReinvitationWorkflow;
+  const { finishWorkspaceDeparture, lockOpenDeparture } = load(
+    "./workspace-offboarding",
+  ) as typeof import("./workspace-offboarding");
+  const runWorkflow = (event: (typeof events)[number]) =>
+    workflow({
+      event,
+      step: {
+        run: (_: string, fn: () => unknown) => fn(),
+        sleep: (_: string, duration: string) => assert.equal(duration, "5m"),
+        sendEvent: (_: string, data: typeof groupEvents) =>
+          groupEvents.push(...data),
+      },
+    });
+  const profile = (id: string) =>
+    db.query.user.findFirst({ where: eq(user.id, id) });
+  const request = (id: string) =>
+    db.query.profileReinvitation.findFirst({
+      where: eq(profileReinvitation.userId, id),
+    });
+  await db.insert(user).values({ ...defaults, id: actorId, status: "member" });
+  await db
+    .insert(userAccessGrant)
+    .values({ userId: actorId, grant: "super_admin" });
+
+  await t.test(
+    "render, cancellation and authorization have no provider effects",
+    async () => {
+      const input = await former("view");
+      const markup = renderToStaticMarkup(
+        await header({ userId: input.userId, canImpersonate: false }),
+      );
+      assert.match(markup, /Profile actions/);
+      await assert.rejects(submit({ ...input, confirmed: false }));
+      await assert.rejects(
+        submit({ ...input, personalEmail: input.companyEmail }),
+      );
+      await assert.rejects(
+        submit({ ...input, companyEmail: "fixture@example.invalid" }),
+      );
+      const regular = await former("viewer", {
+        status: "member",
+        legalMembershipState: "not_member",
+      });
+      actorId = regular.userId;
+      assert.doesNotMatch(
+        renderToStaticMarkup(
+          await header({ userId: input.userId, canImpersonate: false }),
+        ),
+        /Profile actions/,
+      );
+      await assert.rejects(submit(input), /authorized/);
+      await db
+        .insert(userAccessGrant)
+        .values({ userId: regular.userId, grant: "admin" });
+      await db
+        .insert(userAccessGrant)
+        .values({ userId: input.userId, grant: "super_admin" });
+      await assert.rejects(submit(input), /authorized/);
+      actorId = uid("admin");
+      assert.equal(await request(input.userId), undefined);
+      assert.deepEqual(
+        [directory.size, rotations.length, messages.length, events.length],
+        [0, 0, 0, 0],
+      );
+    },
+  );
+
+  await t.test(
+    "recovers both provider and queue failures, keeps history and welcomes exactly once on replay",
+    async () => {
+      const batchNumber = 10000000 + parseInt(run.slice(0, 5), 16);
+      await db
+        .insert(batch)
+        .values({ number: batchNumber, startDate: "2001-01-01" });
+      const input = await former("return", {
+        status: "alumni",
+        batchNumber,
+        gocardlessMandateId: "old-mandate",
+        gocardlessCustomerId: "old-customer",
+        gocardlessSetupSessionId: "old-setup",
+        gocardlessBillingRequestId: "old-request",
+        department: "events",
+        eventInviteEmail: "old-fixture@example.invalid",
+        eventEmailPreference: "custom",
+      });
+      const { userId } = input;
+      const tenure = {
+        id: uid("tenure"),
+        userId,
+        status: "cancelled" as const,
+        endedAt: new Date("2003-01-01"),
+      };
+      await db.insert(legalMembership).values(tenure);
+      await db.insert(membershipApplication).values({
+        id: uid("application"),
+        legalMembershipId: tenure.id,
+        subjectUserId: userId,
+        status: "submitted",
+      });
+      await db.insert(membershipPayments).values({
+        id: uid("payment"),
+        userId,
+        activationDate: "2002-01-01",
+        status: "paid_out",
+      });
+      await db.insert(membershipTransitionRequest).values({
+        id: uid("departure"),
+        userId,
+        type: "alumni_request",
+        status: "executed",
+      });
+      input.departureId = uid("departure");
+      await db.insert(account).values({
+        id: uid("account"),
+        userId,
+        accountId: uid("deleted-google"),
+        providerId: "google",
+      });
+      await db.insert(session).values([
+        {
+          id: uid("session"),
+          userId,
+          token: uid("token"),
+          updatedAt: new Date(),
+          expiresAt: new Date("2099-01-01"),
+        },
+        {
+          id: uid("impersonation"),
+          userId: actorId,
+          impersonatedBy: userId,
+          token: uid("impersonated"),
+          updatedAt: new Date(),
+          expiresAt: new Date("2099-01-01"),
+        },
+      ]);
+      await db.insert(userAccessGrant).values({ userId, grant: "admin" });
+      await db.insert(userOrganizationPosition).values({
+        userId,
+        position: "department_co_lead",
+        scope: "department",
+        department: "events",
+      });
+      await db.insert(group).values({
+        id: uid("group"),
+        name: "Fixture group",
+        slug: uid("group"),
+      });
+      await db
+        .insert(usersToGroups)
+        .values({ userId, groupId: uid("group"), role: "manager" });
+
+      insertResponseLost = true;
+      await assert.rejects(submit(input), /creation was not acknowledged/);
+      const reserved = await request(userId);
+      assert.equal(reserved?.stage, "reserved");
+      assert.equal((await profile(userId))?.email, null);
+      queueFails = true;
+      await assert.rejects(submit(input), /Queue unavailable/);
+      queueFails = false;
+      assert.equal((await request(userId))?.stage, "ready");
+      assert.deepEqual(await Promise.all([submit(input), submit(input)]), [
+        { error: null },
+        { error: null },
+      ]);
+      assert.equal(directory.size, 1);
+      assert.equal(new Set(events.map((e) => e.data.invitationId)).size, 1);
+      assert.equal(messages.length, 0);
+      const row = await profile(userId);
+      assert.ok(row);
+      assert.equal(row.batchNumber, batchNumber);
+      assert.equal(row.status, "supporting_alumni");
+      assert.equal(row.legalMembershipState, "former_member");
+      assert.deepEqual(
+        [row.email, row.personalEmail],
+        [input.companyEmail, input.personalEmail],
+      );
+      assert.deepEqual(
+        [
+          row.gocardlessMandateId,
+          row.gocardlessCustomerId,
+          row.gocardlessSetupSessionId,
+          row.gocardlessBillingRequestId,
+          row.department,
+          row.eventEmailPreference,
+          row.eventInviteEmail,
+        ],
+        Array(7).fill(null),
+      );
+      assert.equal(
+        (await db.select().from(session)).filter(
+          (s) => s.userId === userId || s.impersonatedBy === userId,
+        ).length,
+        0,
+      );
+      for (const table of [
+        account,
+        usersToGroups,
+        userAccessGrant,
+        userOrganizationPosition,
+      ]) {
+        assert.equal(
+          (await db.select().from(table).where(eq(table.userId, userId)))
+            .length,
+          0,
+        );
+      }
+      const [closed] = await db
+        .select()
+        .from(legalMembership)
+        .where(eq(legalMembership.userId, userId));
+      assert.equal(closed.id, tenure.id);
+      assert.deepEqual(closed.endedAt, tenure.endedAt);
+      assert.equal(
+        (
+          await db
+            .select()
+            .from(membershipApplication)
+            .where(eq(membershipApplication.subjectUserId, userId))
+        )[0]?.status,
+        "submitted",
+      );
+      assert.deepEqual(
+        (
+          await db
+            .select()
+            .from(membershipPayments)
+            .where(eq(membershipPayments.userId, userId))
+        ).map((p) => p.status),
+        ["paid_out"],
+      );
+
+      const stale = {
+        userId,
+        startEmail: input.companyEmail,
+        status: "alumni" as const,
+        transitionRequestId: input.departureId,
+      };
+      await finishWorkspaceDeparture(db, stale, {
+        workspaceId: row.id,
+        lookup: async () => assert.fail(),
+        remove: async () => assert.fail(),
+      });
+      await finishWorkspaceDeparture(db, stale);
+      await assert.rejects(
+        db.transaction((tx) => lockOpenDeparture(tx, userId, uid("departure"))),
+        /already closed/,
+      );
+      assert.equal((await profile(userId))?.email, input.companyEmail);
+
+      emailFailure = "throttle";
+      await assert.rejects(runWorkflow(events[0]), /can be retried/);
+      assert.equal((await request(userId))?.stage, "ready");
+      assert.equal(messages.length, 0);
+      emailFailure = null;
+      await Promise.all(events.map(runWorkflow));
+      await runWorkflow(events[0]);
+      assert.deepEqual(
+        messages.map(({ to }) => to),
+        [input.personalEmail, input.companyEmail],
+      );
+      assert.equal(new Set(rotations).size, 1);
+      assert.equal(rotations.length, 2); // First password was never mailed (explicit 429).
+      assert.equal(await request(userId), undefined);
+      assert.ok(
+        groupEvents.every((e) =>
+          [
+            realEvents.cockpitUserUpdated.name,
+            realEvents.userSystemGroupsSync.name,
+          ].includes(e.name as never),
+        ),
+      );
+      assert.ok(
+        groupEvents.some((e) =>
+          JSON.stringify(e.data).includes(String(batchNumber)),
+        ),
+      );
+      assert.deepEqual(
+        (await db.select().from(auditLog).where(eq(auditLog.subjectId, userId)))
+          .map((a) => a.eventType)
+          .sort(),
+        ["user.reinvitation_requested", "user.reinvited"],
+      );
+    },
+  );
+
+  await t.test(
+    "rejects normalized address collisions, occupied Workspace identities and simultaneous claims",
+    async () => {
+      const input = await former("collision");
+      await former("owner", {
+        personalEmail: input.personalEmail.toUpperCase(),
+      });
+      assert.match((await submit(input)).error ?? "", /another Cockpit/);
+      assert.equal(await request(input.userId), undefined);
+      const a = await former("race-a");
+      const b = await former("race-b");
+      b.personalEmail = a.personalEmail.toUpperCase();
+      const results = await Promise.all([submit(a), submit(b)]);
+      assert.equal(results.filter((r) => r.error === null).length, 1);
+      const occupied = await former("occupied");
+      directory.set("other-id", {
+        id: "other-id",
+        primaryEmail: occupied.companyEmail,
+      });
+      assert.match((await submit(occupied)).error ?? "", /already in use/);
+      assert.equal(await request(occupied.userId), undefined);
+      assert.equal((await profile(occupied.userId))?.status, "cancelled");
+      const linked = await former("still-linked");
+      await db.insert(account).values({
+        id: uid("live-link"),
+        userId: linked.userId,
+        accountId: "other-id",
+        providerId: "google",
+      });
+      assert.match(
+        (await submit(linked)).error ?? "",
+        /previous Google identity/,
+      );
+    },
+  );
+
+  await t.test(
+    "holds pending departures, the seven-day deletion and live tenures",
+    async () => {
+      const input = await former("grace");
+      await db
+        .update(user)
+        .set({ email: input.companyEmail })
+        .where(eq(user.id, input.userId));
+      const departureId = uid("grace-departure");
+      await db.insert(membershipTransitionRequest).values({
+        id: departureId,
+        userId: input.userId,
+        type: "cancellation",
+        status: "pending",
+      });
+      assert.match((await submit(input)).error ?? "", /offboarding/);
+      await db
+        .update(membershipTransitionRequest)
+        .set({ status: "executed" })
+        .where(eq(membershipTransitionRequest.id, departureId));
+      input.departureId = departureId;
+      assert.match((await submit(input)).error ?? "", /offboarding/);
+      const deleted: string[] = [];
+      const departure = {
+        userId: input.userId,
+        transitionRequestId: departureId,
+        startEmail: input.companyEmail,
+        status: "cancelled" as const,
+      };
+      await finishWorkspaceDeparture(db, departure, {
+        workspaceId: uid("old-google-id"),
+        lookup: async () => assert.fail(),
+        remove: async (id) => {
+          deleted.push(id);
+        },
+      });
+      assert.deepEqual(deleted, [uid("old-google-id")]);
+      assert.deepEqual(await submit(input), { error: null });
+      await finishWorkspaceDeparture(db, departure);
+      assert.equal((await profile(input.userId))?.email, input.companyEmail);
+      const live = await former("live");
+      await db.insert(legalMembership).values({
+        id: uid("live-tenure"),
+        userId: live.userId,
+        status: "application_pending",
+      });
+      assert.match((await submit(live)).error ?? "", /open legal membership/);
+    },
+  );
+
+  await t.test(
+    "an ambiguous welcome acknowledgement never rotates the password or sends again",
+    async () => {
+      const input = await former("ambiguous");
+      assert.deepEqual(await submit(input), { error: null });
+      const event = events.at(-1);
+      assert.ok(event);
+      const before = messages.length;
+      const passwords = rotations.length;
+      emailFailure = "uncertain";
+      await assert.rejects(runWorkflow(event), /acceptance is uncertain/);
+      emailFailure = null;
+      await runWorkflow(event);
+      assert.match((await submit(input)).error ?? "", /awaiting review/);
+      assert.equal(messages.length, before + 1);
+      assert.equal(rotations.length, passwords + 1);
+      assert.equal((await request(input.userId))?.stage, "sending_signin");
+    },
+  );
+
+  await t.test(
+    "a stale deletion, cached group update and changed recipient cannot affect a later tenure",
+    async () => {
+      const input = await former("second-term");
+      const old = uid("first-departure");
+      const next = uid("next-departure");
+      await db.insert(membershipTransitionRequest).values({
+        id: old,
+        userId: input.userId,
+        type: "cancellation",
+        status: "executed",
+        requestedAt: new Date("2001-01-01"),
+      });
+      input.departureId = old;
+      assert.deepEqual(await submit(input), { error: null });
+      const delivery = events.at(-1);
+      assert.ok(delivery);
+      const { currentSystemGroupMembership } = load(
+        "./current-group-membership",
+      ) as typeof import("./current-group-membership");
+      assert.equal(
+        await currentSystemGroupMembership(
+          input.userId,
+          input.companyEmail,
+          "members",
+        ),
+        true,
+      );
+      assert.equal(
+        await currentSystemGroupMembership(
+          input.userId,
+          input.companyEmail,
+          "legal-board",
+        ),
+        false,
+      );
+      await db
+        .update(user)
+        .set({ personalEmail: "changed@example.invalid" })
+        .where(eq(user.id, input.userId));
+      const sent = messages.length;
+      const passwords = rotations.length;
+      await runWorkflow(delivery);
+      assert.deepEqual([messages.length, rotations.length], [sent, passwords]);
+      await db.insert(membershipTransitionRequest).values({
+        id: next,
+        userId: input.userId,
+        type: "cancellation",
+        status: "acknowledged",
+      });
+      await db
+        .update(user)
+        .set({ status: "cancelled" })
+        .where(eq(user.id, input.userId));
+      await finishWorkspaceDeparture(
+        db,
+        {
+          userId: input.userId,
+          transitionRequestId: old,
+          status: "cancelled",
+          startEmail: input.companyEmail,
+        },
+        {
+          workspaceId: undefined,
+          lookup: async () => assert.fail(),
+          remove: async () => assert.fail(),
+        },
+      );
+      assert.equal((await profile(input.userId))?.email, input.companyEmail);
+    },
+  );
+
+  await t.test(
+    "old payment setup replies cannot reattach payment references",
+    async () => {
+      const input = await former("payment-race", {
+        status: "member",
+        legalMembershipState: "active_member",
+        email: `qa.${uid("payment-setup")}@start-berlin.com`,
+        gocardlessSetupSessionId: uid("old-setup"),
+      });
+      const originalActor = actorId;
+      actorId = input.userId;
+      stubs["@/lib/gocardless/membership-flow"] = {
+        createMembershipFlow: async () => {
+          await db
+            .update(user)
+            .set({
+              status: "supporting_alumni",
+              legalMembershipState: "former_member",
+              gocardlessSetupSessionId: null,
+            })
+            .where(eq(user.id, actorId));
+          return {
+            billingRequestId: "obsolete-billing-request",
+            customerId: "obsolete-customer",
+            hostedUrl: "https://example.invalid",
+          };
+        },
+      };
+      try {
+        const { startMembershipPaymentAction } = load(
+          "@/app/(authenticated)/(app)/(default)/membership/start-payment-action",
+        );
+        await assert.rejects(
+          startMembershipPaymentAction(),
+          /no longer active/,
+        );
+        const current = await profile(input.userId);
+        assert.ok(current);
+        assert.deepEqual(
+          [
+            current.gocardlessBillingRequestId,
+            current.gocardlessCustomerId,
+            current.gocardlessMandateId,
+          ],
+          [null, null, null],
+        );
+      } finally {
+        actorId = originalActor;
+      }
+    },
+  );
+
+  await t.test(
+    "a retained local address can be used after verifying it is free; a Google ID linked elsewhere cannot",
+    async () => {
+      const input = await former("retained", {
+        status: "alumni",
+        legalMembershipState: "not_member",
+      });
+      await db
+        .update(user)
+        .set({ email: input.companyEmail })
+        .where(eq(user.id, input.userId));
+      assert.deepEqual(await submit(input), { error: null });
+      assert.equal(
+        (await profile(input.userId))?.legalMembershipState,
+        "not_member",
+      );
+      const collision = await former("foreign-identity");
+      insertResponseLost = true;
+      await assert.rejects(submit(collision), /creation was not acknowledged/);
+      const google = lookup(collision.companyEmail);
+      assert.ok(google);
+      await db.insert(account).values({
+        id: uid("other-google-link"),
+        userId: input.userId,
+        accountId: google.id,
+        providerId: "google",
+      });
+      assert.match(
+        (await submit(collision)).error ?? "",
+        /linked to another Cockpit profile/,
+      );
+      assert.equal((await profile(collision.userId))?.email, null);
+    },
+  );
+
+  await t.test(
+    "both offboarding workflows ignore an already executed request on a fresh replay",
+    async () => {
+      const input = await former("closed-replay", {
+        status: "supporting_alumni",
+      });
+      for (const [type, workflow, firstStep] of [
+        [
+          "cancellation",
+          load("@/inngest/membership-cancellation-workflow")
+            .membershipCancellationWorkflow,
+          "read-user-data",
+        ],
+        [
+          "alumni_request",
+          load("@/inngest/membership-transition-workflow")
+            .membershipTransitionWorkflow,
+          "read-request-data",
+        ],
+      ] as const) {
+        const transitionRequestId = uid(`replay-${type}`);
+        await db.insert(membershipTransitionRequest).values({
+          id: transitionRequestId,
+          userId: input.userId,
+          type,
+          status: "executed",
+        });
+        await workflow({
+          event: {
+            data: {
+              userId: input.userId,
+              transitionRequestId,
+              type,
+              requiresAcknowledgement: true,
+            },
+          },
+          step: {
+            run: (id: string, fn: () => unknown) => {
+              assert.equal(id, firstStep);
+              return fn();
+            },
+          },
+        });
+      }
+    },
+  );
+
+  await t.test(
+    "a pre-deployment deletion checks the suspended immutable identity before clearing the old address",
+    async () => {
+      const input = await former("legacy");
+      const startEmail = input.companyEmail;
+      await db
+        .update(user)
+        .set({ email: startEmail })
+        .where(eq(user.id, input.userId));
+      const transitionRequestId = uid("legacy-departure");
+      await db.insert(membershipTransitionRequest).values({
+        id: transitionRequestId,
+        userId: input.userId,
+        type: "cancellation",
+        status: "executed",
+        requestedAt: new Date("2003-01-01"),
+      });
+      const data = {
+        userId: input.userId,
+        startEmail,
+        transitionRequestId,
+        status: "cancelled" as const,
+      };
+      const candidate = {
+        id: uid("immutable"),
+        primaryEmail: startEmail,
+        creationTime: "2001-01-01",
+        suspended: false,
+      };
+      const removed: string[] = [];
+      const legacy = {
+        workspaceId: undefined,
+        lookup: async () => candidate,
+        remove: async (id: string) => {
+          removed.push(id);
+        },
+      };
+      await assert.rejects(
+        finishWorkspaceDeparture(db, data, legacy),
+        /no longer suspended/,
+      );
+      assert.deepEqual(removed, []);
+      assert.equal((await profile(input.userId))?.email, startEmail);
+      candidate.suspended = true;
+      await finishWorkspaceDeparture(db, data, legacy);
+      assert.deepEqual(removed, [candidate.id]);
+      assert.equal((await profile(input.userId))?.email, null);
+    },
+  );
+
+  await t.test(
+    "ordinary account creation still queues the two welcome messages for its own profile",
+    async () => {
+      const { createUserAction } = load(
+        "@/app/(authenticated)/(app)/(default)/admin/people/create-user-action",
+      );
+      const { onboardNewUserWorkflow } = load("@/inngest/new-user-workflow");
+      const personalEmail = `${uid("ordinary")}@example.invalid`;
+      const companyEmail = `qa.${uid("ordinary")}@start-berlin.com`;
+      const fields = {
+        ...defaults,
+        personalEmail,
+        companyEmail,
+        status: "onboarding",
+        department: "events",
+      };
+      await createUserAction(fields);
+      const created = events.at(-1);
+      assert.ok(created);
+      assert.equal(created.name, realEvents.userCreated.name);
+      const offset = messages.length;
+      await onboardNewUserWorkflow({
+        event: created,
+        step: {
+          run: (_id: string, callback: () => unknown) => callback(),
+          sendEvent: () => {},
+          sleep: () => {},
+        },
+      });
+      assert.deepEqual(
+        messages.slice(offset).map((message) => message.to),
+        [personalEmail, companyEmail],
+      );
+      assert.equal((await profile(created.data.userId))?.status, "onboarding");
+    },
+  );
+});

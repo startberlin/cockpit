@@ -1,9 +1,9 @@
 import "server-only";
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import db from "@/db";
 import { user } from "@/db/schema/auth";
-import { group } from "@/db/schema/group";
+import { group, usersToGroups } from "@/db/schema/group";
 import {
   addGroupMember,
   removeGroupMember,
@@ -48,14 +48,27 @@ export const syncManualGroupMemberWorkflow = inngest.createFunction(
 
     if (!googleGroupEmail || !email) return { skipped: true };
 
-    if (event.name === events.groupMemberAdded.name) {
-      await step.run("add-to-google-group", () =>
-        addGroupMember(googleGroupEmail, email),
-      );
-    } else {
-      await step.run("remove-from-google-group", () =>
-        removeGroupMember(googleGroupEmail, email),
-      );
-    }
+    const adding = event.name === events.groupMemberAdded.name;
+    await step.run(
+      adding ? "add-to-google-group" : "remove-from-google-group",
+      async () => {
+        const [current, membership] = await Promise.all([
+          db.query.user.findFirst({
+            where: eq(user.id, userId),
+            columns: { email: true },
+          }),
+          db.query.usersToGroups.findFirst({
+            where: and(
+              eq(usersToGroups.groupId, groupId),
+              eq(usersToGroups.userId, userId),
+            ),
+            columns: { userId: true },
+          }),
+        ]);
+        if (current?.email !== email || Boolean(membership) !== adding) return;
+        if (adding) await addGroupMember(googleGroupEmail, email);
+        else await removeGroupMember(googleGroupEmail, email);
+      },
+    );
   },
 );

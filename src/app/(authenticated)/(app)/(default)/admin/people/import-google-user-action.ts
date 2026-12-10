@@ -2,6 +2,10 @@
 
 import { after } from "next/server";
 import db from "@/db";
+import {
+  findReservedAddress,
+  lockInvitationAddresses,
+} from "@/db/profile-reinvitation";
 import { user as userTable } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import { actionClient } from "@/lib/action-client";
@@ -93,6 +97,16 @@ export const importGoogleWorkspaceUserAction = actionClient
     });
 
     if (existingUser) {
+      if (
+        await db.query.profileReinvitation.findFirst({
+          columns: { id: true },
+          where: (i, { eq }) => eq(i.userId, existingUser.id),
+        })
+      ) {
+        throw new Error(
+          "This profile is being reinvited through its invitation.",
+        );
+      }
       // Idempotent recovery: user already imported (e.g. previous inngest.send
       // failed after the transaction committed). Resend events and return success.
       await inngest.send({
@@ -216,6 +230,10 @@ export const importGoogleWorkspaceUserAction = actionClient
         : null;
 
     const createdUser = await db.transaction(async (tx) => {
+      const addresses = [workspaceUser.primaryEmail.toLowerCase()];
+      await lockInvitationAddresses(tx, addresses);
+      if (await findReservedAddress(tx, addresses))
+        throw new Error("This address is reserved for a profile reinvitation.");
       const [createdUser] = await tx
         .insert(userTable)
         .values({
