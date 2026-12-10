@@ -172,5 +172,20 @@ export function createJobboardEmailQueue<
     return result.status === "exhausted" ? "exhausted" : "pending";
   }
 
-  return { claimNext, finish, retry };
+  async function nextActionAt(
+    scope: "all" | "unlocked" = "all",
+  ): Promise<number | null> {
+    const query = db
+      .select({ due: notification.emailNextActionAt })
+      .from(notification)
+      .where(inArray(notification.emailStatus, ["pending", "sending"]))
+      .orderBy(asc(notification.emailNextActionAt))
+      .limit(1);
+    const [next] = await (scope === "unlocked"
+      ? query.for("update", { skipLocked: true })
+      : query);
+    return next?.due?.getTime() ?? null;
+  }
+
+  return { claimNext, finish, retry, nextActionAt };
 }
