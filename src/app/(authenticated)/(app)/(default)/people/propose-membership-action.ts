@@ -1,14 +1,12 @@
 "use server";
 
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
 import { after } from "next/server";
 import { returnValidationErrors } from "next-safe-action";
 import { z } from "zod";
 import db from "@/db";
 import { getAllUserAuthorities, getUserAuthority } from "@/db/authority";
-import { findLiveLegalMembership } from "@/db/membership";
-import { user } from "@/db/schema/auth";
+import { findLiveLegalMembership, lockMembershipUser } from "@/db/membership";
 import { legalMembership } from "@/db/schema/legal-membership";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -27,11 +25,7 @@ export const proposeMembershipAction = actionClient
     const authority = await getUserAuthority(ctx.user.id);
     const proposal = await db.transaction(async (tx) => {
       // Serialize proposals for this person and authorize against their current department.
-      const [person] = await tx
-        .select()
-        .from(user)
-        .where(eq(user.id, parsedInput.userId))
-        .for("no key update");
+      const person = await lockMembershipUser(tx, parsedInput.userId);
 
       if (
         !person ||

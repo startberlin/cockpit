@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { createRequire } from "node:module";
-import { isAbsolute } from "node:path";
 import { test } from "node:test";
 import { eq, inArray, or } from "drizzle-orm";
-import { isValidElement, type ReactElement, type ReactNode } from "react";
-import { render } from "react-email";
-import type { User } from "@/db/schema/auth";
+import { isValidElement, type ReactNode } from "react";
+import {
+  connectionString,
+  setupMembershipTest,
+} from "./lib/membership-test-fixture";
 
 function proposalMenuFlag(node: ReactNode): boolean | undefined {
   if (Array.isArray(node))
@@ -16,80 +15,17 @@ function proposalMenuFlag(node: ReactNode): boolean | undefined {
   return node.props.canPropose ?? proposalMenuFlag(node.props.children);
 }
 
-const connectionString = process.env.MEMBERSHIP_PROPOSAL_TEST_DATABASE_URL;
-
 // Run against a freshly migrated private QA database. Actions, queries and workflow
 // handlers are real. Authentication and the external services are test doubles.
 test("a Supporting Alumni profile completes board admission through its own membership application", {
   skip: !connectionString,
 }, async (t) => {
-  assert.ok(connectionString);
-  const url = new URL(connectionString);
-  assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
-  assert.match(url.pathname, /^\/start_cockpit_proposals_qa_\d+$/);
-  for (const [key, value] of url.searchParams) {
-    assert.ok(
-      key === "host" && isAbsolute(value) && !value.includes(","),
-      "expected a local PostgreSQL socket",
-    );
-  }
-  Object.assign(process.env, {
-    DATABASE_URL: connectionString,
-    ENABLE_DEV_LOGIN: "true",
-    DISABLE_EMAIL: "true",
-    DISABLE_GOOGLE_WORKSPACE: "true",
-    DISABLE_SLACK: "true",
-    BETTER_AUTH_SECRET: randomBytes(32).toString("base64"),
-    AWS_REGION: "eu-central-1",
-    AWS_ACCESS_KEY_ID: "test",
-    AWS_SECRET_ACCESS_KEY: "test",
-    AWS_SES_SNS_TOPIC_ARN: "test",
-    NEXT_PUBLIC_COCKPIT_URL: "https://cockpit.example.invalid",
-  });
-
-  const load = createRequire(import.meta.url);
-  const modules = load("node:module") as {
-    _load(request: string, parent: NodeModule, isMain: boolean): unknown;
-  };
-  const originalLoad = modules._load;
-  const messages: { to: string; subject: string; html: string }[] = [];
-  let signedIn: User;
-  const stubs: Record<string, unknown> = {
-    "server-only": {},
-    "next/server": { after: () => {} },
-    "@/db/user": { getCurrentUser: () => signedIn },
-    "@/lib/email": {
-      sendEmail: async (mail: {
-        to: string;
-        subject: string;
-        react: ReactElement;
-      }) => {
-        messages.push({
-          to: mail.to,
-          subject: mail.subject,
-          html: await render(mail.react),
-        });
-      },
-    },
-    "@/lib/legal-documents/drive-archive": {},
-  };
-  t.mock.method(
-    modules,
-    "_load",
-    (request: string, parent: NodeModule, isMain: boolean) =>
-      Object.hasOwn(stubs, request)
-        ? stubs[request]
-        : originalLoad.call(modules, request, parent, isMain),
-  );
-  t.mock.method(globalThis, "fetch", async () => {
-    throw new Error("Unexpected external request");
-  });
-
-  const db = (load("@/db") as typeof import("@/db")).default;
+  const { load, db, session, messages } = setupMembershipTest(t);
   const {
     auditLog,
     legalMembership,
     membershipApplication,
+    membershipTransitionRequest,
     user,
     userOrganizationPosition,
   } = load("@/db/schema") as typeof import("@/db/schema");
@@ -134,6 +70,9 @@ test("a Supporting Alumni profile completes board admission through its own memb
       await db
         .delete(legalMembership)
         .where(inArray(legalMembership.userId, ids));
+      await db
+        .delete(membershipTransitionRequest)
+        .where(inArray(membershipTransitionRequest.userId, ids));
       await db.delete(user).where(inArray(user.id, ids));
     } finally {
       await db.$client.end();
@@ -179,14 +118,14 @@ test("a Supporting Alumni profile completes board admission through its own memb
     db.query.legalMembership.findMany({
       where: eq(legalMembership.userId, candidate.id),
     });
-  signedIn = outsider;
+  session.user = outsider;
   await assert.rejects(
     proposePage({ params: Promise.resolve({ id: candidate.id }) }),
     /NEXT_REDIRECT/,
   );
   assert.ok((await propose(subject)).serverError);
   assert.equal((await forCandidate()).length, 0);
-  signedIn = president;
+  session.user = president;
   await checkProfile(candidate.id, true);
   assert.ok((await propose(subject)).serverError);
   const [admission] = await forCandidate();
@@ -235,6 +174,12 @@ test("a Supporting Alumni profile completes board admission through its own memb
   load("@/inngest/membership-admission-workflow");
   const [options, handler] = register.mock.calls[0].arguments;
   assert.equal(options.idempotency, "event.data.legalMembershipId");
+  assert.deepEqual(options.cancelOn, [
+    {
+      event: events.membershipTenureEnded.name,
+      if: "async.data.legalMembershipId == event.data.legalMembershipId",
+    },
+  ]);
   const applicantEmails = () =>
     messages.filter((mail) => mail.to === candidate.email);
   const step = {
@@ -253,11 +198,27 @@ test("a Supporting Alumni profile completes board admission through its own memb
           { outcome: "closed", legalMembershipId: admission.id },
         );
         assert.equal(messages.length, boardMailCount);
-        signedIn = candidate;
+        session.user = candidate;
         assert.ok((await saveInfo(info)).validationErrors);
         assert.ok((await submit(input)).validationErrors);
-        signedIn = name === "wait-board-vote-0" ? president : vice;
+        session.user = name === "wait-board-vote-0" ? president : vice;
         assert.ok((await propose(subject)).validationErrors);
+        session.impersonatedBy = outsider.id;
+        const votePage = load(
+          `${actions}/admin/tasks/vote-admission/[legalMembershipId]/page`,
+        ).default;
+        const view = await votePage({ params: Promise.resolve(input) });
+        assert.equal(view.props.children[1].props.canVotePersonally, false);
+        const denied = await vote({
+          ...input,
+          value: "yes",
+          displayedResolutionHash: resolutionHash,
+        });
+        assert.match(
+          denied.validationErrors?.value?._errors?.[0] ?? "",
+          /own accounts/,
+        );
+        session.impersonatedBy = null;
         assert.ok(
           (
             await vote({
@@ -270,7 +231,7 @@ test("a Supporting Alumni profile completes board admission through its own memb
         return { data: input };
       }
 
-      signedIn = candidate;
+      session.user = candidate;
       const notices = applicantEmails();
       const last = notices.at(-1);
       assert.ok(last);
@@ -321,9 +282,32 @@ test("a Supporting Alumni profile completes board admission through its own memb
         ]) {
           assert.ok((await save(input)).data.success);
         }
-        signedIn = outsider;
+        session.user = outsider;
         assert.ok((await submit(input)).validationErrors);
-        signedIn = candidate;
+        session.user = candidate;
+        session.impersonatedBy = president.id;
+        const review = await load(`${steps}/page`).default({
+          params: Promise.resolve({ step: "review" }),
+        });
+        assert.equal(review.props.canSubmitPersonally, false);
+        assert.match(
+          (await submit(input)).validationErrors?.legalMembershipId
+            ?._errors?.[0] ?? "",
+          /own account/,
+        );
+        session.impersonatedBy = null;
+        failDispatch = true;
+        assert.match(
+          (await submit(input)).validationErrors?.legalMembershipId
+            ?._errors?.[0] ?? "",
+          /signed application is saved/,
+        );
+        const saved = await db.query.membershipApplication.findFirst({
+          where: eq(membershipApplication.legalMembershipId, admission.id),
+        });
+        assert.equal(saved?.status, "submitted");
+        assert.equal((await forCandidate())[0].status, "processing");
+        failDispatch = false;
         assert.ok((await submit(input)).data?.success);
       }
       return null; // Exercise recovery when the submitted event misses the wait.
@@ -359,7 +343,7 @@ test("a Supporting Alumni profile completes board admission through its own memb
       );
     }),
   );
-  signedIn = president;
+  session.user = president;
   await checkProfile(candidate.id, false);
 
   await t.test(
@@ -424,6 +408,69 @@ test("a Supporting Alumni profile completes board admission through its own memb
       });
       assert.equal(account?.legalMembershipState, "former_member");
       assert.equal(account.status, "supporting_alumni");
+    },
+  );
+  await t.test(
+    "the officer under consideration has no voting task or reminder on their own resolution",
+    async () => {
+      session.user = vice;
+      const result = await propose({ userId: president.id });
+      const id = result.data?.legalMembershipId;
+      assert.ok(id);
+      const { getPendingBoardActionsForUser } = load(
+        "@/db/people-actions",
+      ) as typeof import("@/db/people-actions");
+      assert.ok(
+        !(await getPendingBoardActionsForUser(president.id)).some(
+          (task) => task.legalMembershipId === id,
+        ),
+      );
+      assert.ok(
+        (await getPendingBoardActionsForUser(vice.id)).some(
+          (task) => task.legalMembershipId === id,
+        ),
+      );
+      const { getAdminTasksPage } = load(
+        "@/db/admin-tasks",
+      ) as typeof import("@/db/admin-tasks");
+      const { getUserAuthority } = load(
+        "@/db/authority",
+      ) as typeof import("@/db/authority");
+      const officer = await getUserAuthority(president.id);
+      assert.ok(officer);
+      const tasks = await getAdminTasksPage(
+        officer,
+        { types: ["admission"], memberIds: [president.id] },
+        { page: 1, pageSize: 20 },
+        president.id,
+      );
+      assert.ok(!tasks.rows.some((task) => task.legalMembershipId === id));
+      const before = messages.length;
+      const done = new Error("Initial notice and one reminder observed");
+      await assert.rejects(
+        run({
+          event: {
+            ...start,
+            data: { legalMembershipId: id, subjectUserId: president.id },
+          },
+          runId: "recused-fixture",
+          step: {
+            ...step,
+            waitForEvent: async (name) => {
+              if (name === "wait-board-vote-0") return null;
+              throw done;
+            },
+          },
+        }),
+        done,
+      );
+      assert.deepEqual(
+        messages
+          .slice(before)
+          .map((m) => m.to)
+          .sort(),
+        [vice.email, finance.email, vice.email, finance.email].sort(),
+      );
     },
   );
 });

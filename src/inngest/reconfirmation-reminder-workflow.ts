@@ -4,6 +4,7 @@ import MembershipApplicationReadyEmail from "@/emails/membership/admission/membe
 import { env } from "@/env";
 import { sendEmail } from "@/lib/email";
 import { events, inngest } from "@/lib/inngest";
+import { publishMembershipSubmission } from "@/lib/membership-submission";
 import { track } from "@/lib/posthog-server";
 import { getOnboardingProgress } from "@/schema/onboarding-progress";
 import { notifyUntil, REMINDER_TOTAL_DAYS } from "./lib/step-loops";
@@ -26,8 +27,8 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
     idempotency: "event.data.legalMembershipId",
     cancelOn: [
       {
-        event: events.cancellationRequested.name,
-        if: "async.data.userId == event.data.userId",
+        event: events.membershipTenureEnded.name,
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
       {
         event: events.reconfirmationSubmitted.name,
@@ -48,11 +49,26 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
       remindEveryDays: REMINDER_INTERVAL_DAYS,
       send: async (index) => {
         const lm = await db.query.legalMembership.findFirst({
-          where: (l, { eq }) => eq(l.id, legalMembershipId),
-          columns: { status: true },
+          where: (l, { and, eq }) =>
+            and(eq(l.id, legalMembershipId), eq(l.userId, userId)),
+          columns: { status: true, boardResolutionHash: true },
+          with: {
+            membershipApplication: {
+              columns: { status: true, subjectUserId: true },
+            },
+          },
         });
 
-        if (!lm || lm.status !== "membership_reconfirmation_pending") return;
+        if (
+          lm?.status === "processing" &&
+          !lm.boardResolutionHash &&
+          lm.membershipApplication?.status === "submitted" &&
+          lm.membershipApplication.subjectUserId === userId
+        ) {
+          await publishMembershipSubmission(legalMembershipId, userId, true);
+          return;
+        }
+        if (lm?.status !== "membership_reconfirmation_pending") return;
 
         const u = await db.query.user.findFirst({
           where: (uu, { eq }) => eq(uu.id, userId),

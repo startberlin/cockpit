@@ -1,0 +1,520 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { eq, inArray, or } from "drizzle-orm";
+import type { User } from "@/db/schema/auth";
+import {
+  connectionString,
+  setupMembershipTest,
+} from "./lib/membership-test-fixture";
+
+type TestEvent = { name: string; data: Record<string, unknown> };
+type Wait = (name: string) => Promise<{ data: Record<string, unknown> } | null>;
+type Step = {
+  run: (name: string, work: () => Promise<unknown>) => Promise<unknown>;
+  waitForEvent: Wait;
+  sendEvent: (id: string, event: TestEvent) => Promise<void>;
+  sleep: () => Promise<void>;
+};
+type Handler = (ctx: {
+  event: TestEvent;
+  runId: string;
+  step: Step;
+}) => Promise<unknown>;
+
+test("admission and effective departure share the current tenure", {
+  skip: !connectionString,
+  timeout: 30000,
+}, async (t) => {
+  const { db, session, load, messages } = setupMembershipTest(t);
+  const {
+    user,
+    userAccessGrant,
+    legalMembership,
+    auditLog,
+    membershipApplication,
+    membershipTransitionRequest,
+  } = load("@/db/schema") as typeof import("@/db/schema");
+  const { newId } = load("@/lib/id") as typeof import("@/lib/id");
+  const { events, inngest } = load(
+    "@/lib/inngest",
+  ) as typeof import("@/lib/inngest");
+  const actions = "@/app/(authenticated)/(app)/(default)";
+  const { submitApplicationAction: submit } = load(
+    `${actions}/membership/application/[step]/submit-application-action`,
+  ) as typeof import("@/app/(authenticated)/(app)/(default)/membership/application/[step]/submit-application-action");
+  const { boardKickAction: remove } = load(
+    `${actions}/admin/people/[id]/board-kick-action`,
+  ) as typeof import("@/app/(authenticated)/(app)/(default)/admin/people/[id]/board-kick-action");
+  const { requestTransitionAction: requestTransition } = load(
+    `${actions}/membership/request-transition-action`,
+  ) as typeof import("@/app/(authenticated)/(app)/(default)/membership/request-transition-action");
+  const { retractTransitionAction: withdraw } = load(
+    `${actions}/membership/retract-transition-action`,
+  ) as typeof import("@/app/(authenticated)/(app)/(default)/membership/retract-transition-action");
+
+  const ids: string[] = [];
+  t.after(async () => {
+    try {
+      await db
+        .delete(auditLog)
+        .where(
+          or(inArray(auditLog.actorId, ids), inArray(auditLog.subjectId, ids)),
+        );
+      await db
+        .delete(membershipApplication)
+        .where(inArray(membershipApplication.subjectUserId, ids));
+      await db
+        .delete(legalMembership)
+        .where(inArray(legalMembership.userId, ids));
+      await db
+        .delete(membershipTransitionRequest)
+        .where(inArray(membershipTransitionRequest.userId, ids));
+      await db.delete(user).where(inArray(user.id, ids));
+    } finally {
+      await db.$client.end();
+    }
+  });
+
+  async function person(status: User["status"]) {
+    const id = newId("user");
+    ids.push(id);
+    const [row] = await db
+      .insert(user)
+      .values({
+        id,
+        firstName: "Membership",
+        lastName: "Fixture",
+        name: "Membership Fixture",
+        status,
+        email: `${id}@example.invalid`,
+        personalEmail: "fixture@example.invalid",
+        phone: "+12025550123",
+        birthDate: "2000-01-15",
+        eventEmailPreference: "start_email",
+      })
+      .returning();
+    return row;
+  }
+  async function approvedAdmission(subject: User) {
+    const id = newId("legalMembership");
+    await db.insert(legalMembership).values({
+      id,
+      userId: subject.id,
+      status: "admission_pending",
+      boardResolutionHash: "fixture-resolution",
+      boardVotes: ["fixture-one", "fixture-two"].map((voterUserId) => ({
+        voterUserId,
+        value: "yes" as const,
+        castAt: new Date().toISOString(),
+        displayedResolutionHash: "fixture-resolution",
+      })),
+    });
+    await db.insert(membershipApplication).values({
+      id: newId("membershipApplication"),
+      legalMembershipId: id,
+      subjectUserId: subject.id,
+      street: "1 Example Street",
+      city: "Berlin",
+      zip: "10115",
+      country: "DE",
+      birthDate: "2000-01-15",
+      declarations: {
+        naturalPerson: true,
+        legalCapacity: true,
+        supportsPurpose: true,
+        acceptsBylaws: true,
+        acceptsFinancialRegulations: true,
+        acknowledgesFee: true,
+      },
+    });
+    return id;
+  }
+  const register = t.mock.method(inngest, "createFunction");
+  function handler(moduleName: string): Handler {
+    load(`@/inngest/${moduleName}`);
+    const args = register.mock.calls.at(-1)?.arguments;
+    assert.ok(args);
+    return args[1] as unknown as Handler;
+  }
+  const admission = handler("membership-admission-workflow");
+  const cancellation = handler("membership-cancellation-workflow");
+  const transition = handler("membership-transition-workflow");
+  const reconfirmationReminder = handler("reconfirmation-reminder-workflow");
+  const deliveredSubmissions: string[] = [];
+  let onSubmitEvent: (() => Promise<void>) | undefined;
+  t.mock.method(
+    inngest,
+    "send",
+    async (evt: Parameters<typeof inngest.send>[0]) => {
+      if (
+        !Array.isArray(evt) &&
+        evt &&
+        (evt.name === events.applicationSubmitted.name ||
+          evt.name === events.reconfirmationSubmitted.name)
+      ) {
+        if (evt.id) deliveredSubmissions.push(evt.id);
+        await onSubmitEvent?.();
+      }
+      return { ids: ["fixture"] };
+    },
+  );
+  const emitted: TestEvent[] = [];
+  const step: Step = {
+    run: async (name, work) => {
+      if (name.startsWith("archive-")) return { driveFileId: null };
+      if (
+        [
+          "suspend-google-account",
+          "hard-delete-google-account",
+          "generate-and-archive-pdf",
+        ].includes(name)
+      )
+        return;
+      return work();
+    },
+    waitForEvent: async (name) => {
+      throw new Error(`Unexpected wait ${name}`);
+    },
+    sendEvent: async (_id, event) => {
+      emitted.push(event);
+    },
+    sleep: async () => {},
+  };
+  const tenure = (id: string) =>
+    db.query.legalMembership.findFirst({ where: eq(legalMembership.id, id) });
+  const profile = (id: string) =>
+    db.query.user.findFirst({ where: eq(user.id, id) });
+  const hasEnded = (id: string) =>
+    emitted.some(
+      (e) =>
+        e.name === events.membershipTenureEnded.name &&
+        e.data.legalMembershipId === id,
+    );
+  const officer = await person("member");
+  await db
+    .insert(userAccessGrant)
+    .values({ userId: officer.id, grant: "super_admin" });
+
+  await t.test(
+    "board removal during processing survives a late activation and ambiguous submission delivery",
+    async () => {
+      const subject = await person("supporting_alumni");
+      const id = await approvedAdmission(subject);
+      const received = Promise.withResolvers<void>();
+      const failAcknowledgement = Promise.withResolvers<void>();
+      let pendingSubmit: ReturnType<typeof submit> | undefined;
+      onSubmitEvent = async () => {
+        received.resolve();
+        await failAcknowledgement.promise;
+        throw new Error("Ambiguous delivery");
+      };
+      let removed = false;
+      try {
+        const result = await admission({
+          event: {
+            name: events.admissionWorkflowStarted.name,
+            data: { subjectUserId: subject.id, legalMembershipId: id },
+          },
+          runId: "board-removal-fixture",
+          step: {
+            ...step,
+            waitForEvent: async () => {
+              session.user = subject;
+              pendingSubmit = submit({ legalMembershipId: id });
+              await Promise.race([
+                received.promise,
+                pendingSubmit.then(() => {
+                  throw new Error("Submission did not dispatch");
+                }),
+              ]);
+              return { data: { legalMembershipId: id } };
+            },
+            run: async (name, work) => {
+              if (name === "archive-board-resolution") {
+                assert.equal((await tenure(id))?.status, "processing");
+                assert.equal(
+                  (await profile(subject.id))?.legalMembershipState,
+                  "active_member",
+                );
+                session.user = officer;
+                const requestId = (await remove({ targetUserId: subject.id }))
+                  .data?.requestId;
+                assert.ok(requestId);
+                await cancellation({
+                  event: {
+                    name: events.cancellationRequested.name,
+                    data: {
+                      userId: subject.id,
+                      transitionRequestId: requestId,
+                      requiresAcknowledgement: false,
+                      reason: "removed_by_board",
+                    },
+                  },
+                  runId: "effective-board-removal",
+                  step: {
+                    ...step,
+                    run: async (name, work) => {
+                      const result = await step.run(name, work);
+                      if (name === "execute-cancellation-transaction") {
+                        assert.deepEqual(await work(), result);
+                      }
+                      return result;
+                    },
+                  },
+                });
+                assert.ok(hasEnded(id));
+                failAcknowledgement.resolve();
+                assert.ok((await pendingSubmit)?.data?.success);
+                removed = true;
+              }
+              return step.run(name, work);
+            },
+          },
+        });
+        assert.deepEqual(result, { outcome: "closed", legalMembershipId: id });
+        assert.ok(removed);
+        const ended = await tenure(id);
+        assert.equal(ended?.status, "cancelled");
+        assert.ok(ended.endedAt);
+        assert.equal(
+          (await profile(subject.id))?.legalMembershipState,
+          "former_member",
+        );
+        const signed = await db.query.membershipApplication.findFirst({
+          where: eq(membershipApplication.legalMembershipId, id),
+        });
+        assert.equal(signed?.status, "submitted");
+        assert.ok(
+          signed.submittedAt &&
+            signed.feeTextVersion &&
+            signed.applicationVersion,
+        );
+      } finally {
+        failAcknowledgement.resolve();
+        onSubmitEvent = undefined;
+      }
+    },
+  );
+
+  await t.test(
+    "a withdrawn alumni departure leaves the running admission able to finish",
+    async () => {
+      const subject = await person("supporting_alumni");
+      const id = await approvedAdmission(subject);
+      const result = await admission({
+        event: {
+          name: events.admissionWorkflowStarted.name,
+          data: { subjectUserId: subject.id, legalMembershipId: id },
+        },
+        runId: "withdrawn-exit-admission",
+        step: {
+          ...step,
+          waitForEvent: async () => {
+            session.user = subject;
+            const requestId = (
+              await requestTransition({
+                type: "alumni_request",
+                keepPersonalEmail: false,
+              })
+            ).data?.requestId;
+            assert.ok(requestId);
+            await transition({
+              event: {
+                name: events.transitionRequested.name,
+                data: {
+                  userId: subject.id,
+                  transitionRequestId: requestId,
+                  type: "alumni_request",
+                  keepPersonalEmail: false,
+                },
+              },
+              runId: "withdrawn-alumni-exit",
+              step: {
+                ...step,
+                waitForEvent: async () => {
+                  const withdrawn = await withdraw({ requestId });
+                  assert.equal(withdrawn.serverError, undefined);
+                  const request =
+                    await db.query.membershipTransitionRequest.findFirst({
+                      where: eq(membershipTransitionRequest.id, requestId),
+                    });
+                  assert.equal(request?.status, "retracted");
+                  return { data: { acknowledgedByUserId: officer.id } }; // A late wake after withdrawal.
+                },
+              },
+            });
+            assert.ok(!hasEnded(id));
+            assert.equal((await tenure(id))?.status, "application_pending");
+            assert.ok((await submit({ legalMembershipId: id })).data?.success);
+            return { data: { legalMembershipId: id } };
+          },
+        },
+      });
+      assert.deepEqual(result, { outcome: "activated", legalMembershipId: id });
+      assert.equal((await profile(subject.id))?.status, "supporting_alumni");
+    },
+  );
+
+  for (const phase of ["admission_pending", "processing"] as const) {
+    await t.test(
+      `an effective alumni exit closes a ${phase} tenure opened after its initial snapshot`,
+      async () => {
+        const subject = await person("supporting_alumni");
+        session.user = subject;
+        const requestId = (
+          await requestTransition({
+            type: "alumni_request",
+            keepPersonalEmail: false,
+          })
+        ).data?.requestId;
+        assert.ok(requestId);
+        const id = newId("legalMembership");
+        await transition({
+          event: {
+            name: events.transitionRequested.name,
+            data: {
+              userId: subject.id,
+              transitionRequestId: requestId,
+              type: "alumni_request",
+              keepPersonalEmail: false,
+            },
+          },
+          runId: "effective-alumni-exit",
+          step: {
+            ...step,
+            waitForEvent: async () => {
+              await db.insert(legalMembership).values({
+                id,
+                userId: subject.id,
+                status: phase,
+              });
+              if (phase === "processing")
+                await db.insert(membershipApplication).values({
+                  id: newId("membershipApplication"),
+                  legalMembershipId: id,
+                  subjectUserId: subject.id,
+                  status: "submitted",
+                  submittedAt: new Date(),
+                });
+              return { data: { acknowledgedByUserId: officer.id } };
+            },
+          },
+        });
+        assert.ok(hasEnded(id));
+        assert.equal((await tenure(id))?.status, "cancelled");
+        const departed = await profile(subject.id);
+        assert.equal(departed?.status, "alumni");
+        assert.equal(
+          departed.legalMembershipState,
+          phase === "processing" ? "former_member" : "not_member",
+        );
+        const notice = messages.findLast(
+          (mail) => mail.to === subject.personalEmail,
+        );
+        assert.equal(
+          notice?.subject,
+          phase === "processing"
+            ? "Your START Berlin membership has ended"
+            : "Your START Berlin account has been closed",
+        );
+      },
+    );
+  }
+  await t.test(
+    "a resigned member can withdraw before the cancellation transaction wins",
+    async () => {
+      const subject = await person("member");
+      const id = newId("legalMembership");
+      await db
+        .insert(legalMembership)
+        .values({ id, userId: subject.id, status: "active" });
+      await db
+        .update(user)
+        .set({ legalMembershipState: "active_member" })
+        .where(eq(user.id, subject.id));
+      session.user = subject;
+      const { cancelMembershipAction } = load(
+        `${actions}/membership/cancel/cancel-action`,
+      ) as typeof import("@/app/(authenticated)/(app)/(default)/membership/cancel/cancel-action");
+      const { retractCancellationAction } = load(
+        `${actions}/membership/retract-cancellation-action`,
+      ) as typeof import("@/app/(authenticated)/(app)/(default)/membership/retract-cancellation-action");
+      const requestId = (await cancelMembershipAction({})).data?.requestId;
+      assert.ok(requestId);
+      await cancellation({
+        event: {
+          name: events.cancellationRequested.name,
+          data: {
+            userId: subject.id,
+            transitionRequestId: requestId,
+            requiresAcknowledgement: true,
+            reason: "resigned",
+          },
+        },
+        runId: "withdrawn-resignation",
+        step: {
+          ...step,
+          waitForEvent: async () => {
+            assert.equal(
+              (await retractCancellationAction({ requestId })).serverError,
+              undefined,
+            );
+            return { data: { acknowledgedByUserId: officer.id } };
+          },
+        },
+      });
+      assert.ok(!hasEnded(id));
+      assert.equal((await tenure(id))?.status, "active");
+      assert.equal(
+        (await profile(subject.id))?.legalMembershipState,
+        "active_member",
+      );
+    },
+  );
+  await t.test(
+    "the reconfirmation reminder redelivers the saved signature under the same event ID",
+    async () => {
+      const subject = await person("supporting_alumni");
+      const id = await approvedAdmission(subject);
+      await db
+        .update(legalMembership)
+        .set({
+          status: "membership_reconfirmation_pending",
+          boardResolutionHash: null,
+          boardVotes: null,
+        })
+        .where(eq(legalMembership.id, id));
+      session.user = subject;
+      onSubmitEvent = async () => {
+        throw new Error("Uncertain reconfirmation dispatch");
+      };
+      try {
+        assert.match(
+          (await submit({ legalMembershipId: id })).validationErrors
+            ?.legalMembershipId?._errors?.[0] ?? "",
+          /signed application is saved/,
+        );
+      } finally {
+        onSubmitEvent = undefined;
+      }
+      const before = messages.length;
+      await reconfirmationReminder({
+        event: {
+          name: events.reconfirmationPending.name,
+          data: { legalMembershipId: id, userId: subject.id },
+        },
+        runId: "recover-reconfirmation",
+        step: {
+          ...step,
+          waitForEvent: async () => ({ data: { legalMembershipId: id } }),
+        },
+      });
+      assert.equal(messages.length, before);
+      assert.deepEqual(
+        deliveredSubmissions.slice(-2),
+        Array(2).fill(`membership-submission-${id}`),
+      );
+      assert.equal((await tenure(id))?.status, "processing");
+    },
+  );
+});

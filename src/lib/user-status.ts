@@ -2,6 +2,14 @@ import type { UserStatus } from "@/db/schema/auth";
 
 export const SYSTEM_USER_EMAIL = "cockpit-system-user@start-berlin.com";
 
+export function isActiveCockpitStatus(status: UserStatus) {
+  return (
+    status === "onboarding" ||
+    status === "member" ||
+    status === "supporting_alumni"
+  );
+}
+
 export const USER_STATUS_INFO: Record<
   UserStatus,
   { label: string; description: string }

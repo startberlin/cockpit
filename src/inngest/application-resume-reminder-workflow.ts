@@ -25,8 +25,8 @@ export const applicationResumeReminderWorkflow = inngest.createFunction(
         if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
       {
-        event: events.cancellationRequested.name,
-        if: "async.data.userId == event.data.userId",
+        event: events.membershipTenureEnded.name,
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
     ],
   },

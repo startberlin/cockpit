@@ -4,12 +4,14 @@ import { and, eq } from "drizzle-orm";
 import { after } from "next/server";
 import { returnValidationErrors } from "next-safe-action";
 import db from "@/db";
+import { lockMembershipUser } from "@/db/membership";
 import { user as userTable } from "@/db/schema/auth";
 import { membershipApplication } from "@/db/schema/membership-application";
 import { actionClient } from "@/lib/action-client";
 import { newId } from "@/lib/id";
 import { events, inngest } from "@/lib/inngest";
 import { track } from "@/lib/posthog-server";
+import { isActiveCockpitStatus } from "@/lib/user-status";
 import { applicationPersonalInfoSchema } from "../application-validation";
 
 export const saveApplicationPersonalInfoAction = actionClient
@@ -18,6 +20,14 @@ export const saveApplicationPersonalInfoAction = actionClient
     const { user } = ctx;
 
     const membershipStatus = await db.transaction(async (tx) => {
+      const person = await lockMembershipUser(tx, user.id);
+      if (!person || !isActiveCockpitStatus(person.status)) {
+        return returnValidationErrors(applicationPersonalInfoSchema, {
+          legalMembershipId: {
+            _errors: ["This membership application is closed."],
+          },
+        });
+      }
       const ownedMembership = await tx.query.legalMembership.findFirst({
         where: (lm, { and, eq: eqFn, inArray }) =>
           and(

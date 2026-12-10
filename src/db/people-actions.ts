@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import db from ".";
 import type { UserStatus } from "./schema/auth";
 import type { BoardVote } from "./schema/legal-membership";
@@ -26,6 +26,7 @@ export async function getPendingBoardActionsForUser(
     .where(
       and(
         eq(legalMembership.status, "admission_pending"),
+        ne(legalMembership.userId, userId),
         sql`${legalMembership.boardParticipants} @> ${JSON.stringify([{ userId }])}::jsonb`,
       ),
     );

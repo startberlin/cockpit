@@ -1,6 +1,7 @@
 import { and, eq, exists, inArray, isNull, or } from "drizzle-orm";
 import db from "@/db";
 import { getPositionAssignments } from "@/db/authority";
+import { lockMembershipUser } from "@/db/membership";
 import { user } from "@/db/schema/auth";
 import { legalMembership } from "@/db/schema/legal-membership";
 import { membershipApplication } from "@/db/schema/membership-application";
@@ -27,6 +28,7 @@ import { renderBoardResolutionTemplate } from "@/lib/legal-documents/templates/b
 import { ROLE_DISPLAY } from "@/lib/legal-documents/templates/brand";
 import { getProposalSubjectBlockReason } from "@/lib/membership-proposal";
 import { track } from "@/lib/posthog-server";
+import { isActiveCockpitStatus } from "@/lib/user-status";
 import { archiveMembershipApplicationPdf } from "./lib/archive-application-pdf";
 import { notifyAdmissionApplicant } from "./lib/notify-admission-applicant";
 
@@ -41,8 +43,8 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     triggers: [{ event: events.admissionWorkflowStarted }],
     cancelOn: [
       {
-        event: events.cancellationRequested.name,
-        if: "async.data.userId == event.data.subjectUserId",
+        event: events.membershipTenureEnded.name,
+        if: "async.data.legalMembershipId == event.data.legalMembershipId",
       },
     ],
   },
@@ -102,13 +104,16 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     // Load the still-pending recipients: board participants who haven't voted.
     const loadPendingRecipients = async () => {
       const lm = await db.query.legalMembership.findFirst({
-        where: (l, { eq: eqFn }) => eqFn(l.id, legalMembershipId),
+        where: and(
+          eq(legalMembership.id, legalMembershipId),
+          eq(legalMembership.status, "admission_pending"),
+        ),
         columns: { boardParticipants: true, boardVotes: true },
       });
       const voted = new Set((lm?.boardVotes ?? []).map((v) => v.voterUserId));
       const pendingIds = (lm?.boardParticipants ?? [])
         .map((p) => p.userId)
-        .filter((id) => !voted.has(id));
+        .filter((id) => id !== subjectUserId && !voted.has(id));
       if (pendingIds.length === 0) return [];
 
       const pendingUsers = await db.query.user.findMany({
@@ -150,19 +155,22 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
       }
     };
 
-    const evaluateVotes = async (): Promise<VoteOutcome> => {
+    const evaluateVotes = async (): Promise<VoteOutcome | "closed"> => {
       const lm = await db.query.legalMembership.findFirst({
         where: (l, { eq: eqFn }) => eqFn(l.id, legalMembershipId),
-        columns: { boardVotes: true },
+        columns: { boardVotes: true, status: true },
       });
-      const votes = lm?.boardVotes ?? [];
+      if (lm?.status !== "admission_pending") return "closed";
+      const votes = (lm.boardVotes ?? []).filter(
+        (v) => v.voterUserId !== subjectUserId,
+      );
       return computeVoteOutcome(votes.map((v) => v.value));
     };
 
     // Evaluate first, then send the initial "Action required" notice only while
     // the vote is still open — so we never email participants about a resolution
     // that is already decided. Sent exactly once for the whole tenure.
-    let resolution: VoteOutcome = await step.run(
+    let resolution: VoteOutcome | "closed" = await step.run(
       "evaluate-votes-initial",
       evaluateVotes,
     );
@@ -203,6 +211,9 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
 
       iteration += 1;
     }
+
+    if (resolution === "closed")
+      return { outcome: "closed", legalMembershipId };
 
     if (resolution === "pending") {
       await step.run("vote-timeout-to-manual-followup", async () => {
@@ -291,6 +302,8 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
 
     const processing = await step.run("mark-processing", () =>
       db.transaction(async (tx) => {
+        const person = await lockMembershipUser(tx, subjectUserId);
+        if (!person || !isActiveCockpitStatus(person.status)) return false;
         const [accepted] = await tx
           .update(legalMembership)
           .set({ status: "processing" })
@@ -575,6 +588,8 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     // after the person has left.
     const activatedAt = await step.run("activate-legal-membership", () =>
       db.transaction(async (tx) => {
+        const person = await lockMembershipUser(tx, subjectUserId);
+        if (!person || !isActiveCockpitStatus(person.status)) return null;
         const now = new Date();
         const [activated] = await tx
           .update(legalMembership)

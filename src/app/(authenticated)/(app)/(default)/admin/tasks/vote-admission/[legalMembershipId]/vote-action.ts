@@ -10,6 +10,7 @@ import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
 import { events, inngest } from "@/lib/inngest";
 import { can } from "@/lib/permissions/server";
+import { hasPersonalMembershipSession } from "@/lib/personal-membership-action";
 
 const voteInputSchema = z.object({
   legalMembershipId: z.string().min(1),
@@ -22,6 +23,15 @@ export const castVoteAction = actionClient
   .action(async ({ parsedInput, ctx }) => {
     const { legalMembershipId, value, displayedResolutionHash } = parsedInput;
     const currentUser = ctx.user;
+    if (!(await hasPersonalMembershipSession(currentUser.id))) {
+      return returnValidationErrors(voteInputSchema, {
+        value: {
+          _errors: [
+            "Board members must cast their votes from their own accounts.",
+          ],
+        },
+      });
+    }
 
     if (!(await can("membership.resolution.admission.vote"))) {
       throw new Error(

@@ -1,7 +1,7 @@
 import type { User } from "@/db/schema/auth";
 import type { LegalMembershipStatus } from "@/db/schema/legal-membership";
 import { isLegalMember } from "@/lib/legal-membership/legal-privileges";
-import { SYSTEM_USER_EMAIL } from "@/lib/user-status";
+import { isActiveCockpitStatus, SYSTEM_USER_EMAIL } from "@/lib/user-status";
 
 type ProposalSubject = Pick<User, "email" | "status" | "legalMembershipState">;
 
@@ -9,11 +9,7 @@ export function getProposalSubjectBlockReason(person: ProposalSubject) {
   if (isLegalMember(person)) {
     return "This person already has an active legal membership.";
   }
-  if (
-    person.status !== "onboarding" &&
-    person.status !== "member" &&
-    person.status !== "supporting_alumni"
-  ) {
+  if (!isActiveCockpitStatus(person.status)) {
     return "This person must be invited back to Cockpit before a membership proposal.";
   }
   const email = person.email?.trim().toLowerCase();

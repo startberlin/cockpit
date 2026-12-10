@@ -4,6 +4,7 @@ import { getResolutionDetail } from "@/db/board-resolutions";
 import { getCurrentUser } from "@/db/user";
 import { createMetadata } from "@/lib/metadata";
 import { can } from "@/lib/permissions/server";
+import { hasPersonalMembershipSession } from "@/lib/personal-membership-action";
 import ResolutionVoteClient from "./resolution-vote-client";
 
 export const metadata = createMetadata({
@@ -45,6 +46,7 @@ export default async function VoteAdmissionPage({
         ]}
       />
       <ResolutionVoteClient
+        canVotePersonally={await hasPersonalMembershipSession(currentUser.id)}
         resolution={resolution}
         currentUserId={currentUser.id}
         isParticipant={isParticipant}
