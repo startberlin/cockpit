@@ -172,23 +172,15 @@ export function createJobboardEmailQueue<
     return result.status === "exhausted" ? "exhausted" : "pending";
   }
 
-  async function nextWakeAt(minDelaySeconds: number): Promise<number | null> {
+  async function nextActionAt(): Promise<number | null> {
     const [next] = await db
       .select({ due: notification.emailNextActionAt })
       .from(notification)
       .where(inArray(notification.emailStatus, ["pending", "sending"]))
       .orderBy(asc(notification.emailNextActionAt))
       .limit(1);
-    if (!next?.due) return null;
-
-    const earliest = Math.max(
-      next.due.getTime(),
-      clock().getTime() + minDelaySeconds * 1000,
-    );
-    // Concurrent wake-ups for the same second share one Inngest event ID.
-    // Always use a future second so a full batch can schedule its successor.
-    return (Math.floor(earliest / 1000) + 1) * 1000;
+    return next?.due?.getTime() ?? null;
   }
 
-  return { claimNext, finish, retry, nextWakeAt };
+  return { claimNext, finish, retry, nextActionAt };
 }

@@ -9,16 +9,14 @@ test("registers the submission email worker and continues only outstanding work"
   };
   const originalLoad = modules._load;
   // Inspect the SDK registration without initializing the database or SES.
-  const nextWakeAt = t.mock.fn(
-    async (_delay: number): Promise<number | null> => null,
-  );
+  const nextActionAt = t.mock.fn(async (): Promise<number | null> => null);
   const stubs: Record<string, unknown> = {
     "server-only": {},
     "@/db": {},
     "@/emails/jobboard/submission-received": {},
     "@/env": { env: {} },
     "@/lib/email": {},
-    "../db/email-queue": { createJobboardEmailQueue: () => ({ nextWakeAt }) },
+    "../db/email-queue": { createJobboardEmailQueue: () => ({ nextActionAt }) },
   };
   t.mock.method(
     modules,
@@ -55,14 +53,29 @@ test("registers the submission email worker and continues only outstanding work"
   }
 
   // Replay the completed delivery step, as Inngest does when resuming a run.
-  const due = Date.UTC(2026, 11, 10, 12, 31);
-  for (const { wakeAt, throttled, exhausted, delay } of [
-    { wakeAt: null, throttled: 0, exhausted: 0, delay: 0 },
-    { wakeAt: due, throttled: 0, exhausted: 0, delay: 0 },
-    { wakeAt: due, throttled: 1, exhausted: 0, delay: 60 },
-    { wakeAt: due, throttled: 0, exhausted: 1, delay: 60 },
+  const now = Date.UTC(2026, 11, 10, 12, 30);
+  t.mock.method(Date, "now", () => now);
+  for (const { due, accepted, throttled, exhausted, wakeAt } of [
+    { due: null, accepted: 0, throttled: 0, exhausted: 0, wakeAt: null },
+    { due: now, accepted: 1, throttled: 0, exhausted: 0, wakeAt: now + 1000 },
+    { due: now, accepted: 0, throttled: 1, exhausted: 0, wakeAt: now + 61_000 },
+    { due: now, accepted: 0, throttled: 0, exhausted: 1, wakeAt: now + 61_000 },
+    {
+      due: now + 5000,
+      accepted: 0,
+      throttled: 0,
+      exhausted: 0,
+      wakeAt: now + 6000,
+    },
+    {
+      due: now - 60 * 60_000,
+      accepted: 0,
+      throttled: 0,
+      exhausted: 0,
+      wakeAt: now + 901_000,
+    },
   ]) {
-    const totals = { accepted: 1, throttled, exhausted };
+    const totals = { accepted, throttled, exhausted };
     const sendEvent = t.mock.fn(async (_id: string, _event: unknown) => ({
       ids: [],
     }));
@@ -73,12 +86,11 @@ test("registers the submission email worker and continues only outstanding work"
           : execute(),
       sendEvent,
     };
-    nextWakeAt.mock.mockImplementation(async () => wakeAt);
+    nextActionAt.mock.mockImplementation(async () => due);
     const handler = register.mock.calls[0].arguments[1] as unknown as (ctx: {
       step: typeof step;
     }) => Promise<unknown>;
     assert.deepEqual(await handler({ step }), totals);
-    assert.deepEqual(nextWakeAt.mock.calls.at(-1)?.arguments, [delay]);
     const sent = sendEvent.mock.calls.map((call) => call.arguments[1]);
     assert.deepEqual(
       sent,
@@ -86,10 +98,10 @@ test("registers the submission email worker and continues only outstanding work"
         ? []
         : [
             {
-              id: `jobboard-mail-due-${due}`,
+              id: `jobboard-mail-due-${wakeAt}`,
               name: "jobboard/submission-emails.due",
               data: {},
-              ts: due,
+              ts: wakeAt,
             },
           ],
     );

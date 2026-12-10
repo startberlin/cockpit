@@ -11,7 +11,7 @@ import { events, inngest } from "@/lib/inngest";
 import { createJobboardEmailQueue } from "../db/email-queue";
 import {
   drainSubmissionEmailQueue,
-  SUBMISSION_EMAIL_RETRY_SECONDS,
+  nextSubmissionEmailWakeAt,
 } from "../lib/submission-email-delivery";
 
 export const jobboardSubmissionEmails = inngest.createFunction(
@@ -47,12 +47,8 @@ export const jobboardSubmissionEmails = inngest.createFunction(
         });
       }),
     );
-    const wakeAt = await step.run("find-next-submission-email", () =>
-      queue.nextWakeAt(
-        totals.throttled || totals.exhausted
-          ? SUBMISSION_EMAIL_RETRY_SECONDS
-          : 0,
-      ),
+    const wakeAt = await step.run("find-next-submission-email", async () =>
+      nextSubmissionEmailWakeAt(await queue.nextActionAt(), totals),
     );
     if (wakeAt !== null) {
       await step.sendEvent("wake-remaining-submission-emails", {

@@ -5,7 +5,10 @@ import type {
   JobboardEmailClaim,
   JobboardEmailOutcome,
 } from "../db/email-queue";
-import { drainSubmissionEmailQueue } from "./submission-email-delivery";
+import {
+  drainSubmissionEmailQueue,
+  nextSubmissionEmailWakeAt,
+} from "./submission-email-delivery";
 
 const claim: JobboardEmailClaim = {
   token: "test-claim",
@@ -47,6 +50,21 @@ function sesFailure(status: number) {
     $metadata: { httpStatusCode: status },
   });
 }
+
+test("overlapping empty runs share one retry slot while an overdue row is locked", async () => {
+  const { queue } = fixture([]);
+  const empty = await drainSubmissionEmailQueue(queue, async () =>
+    assert.fail(),
+  );
+  const hour = Date.UTC(2026, 11, 10, 12);
+  const due = hour - 60 * 60_000;
+  for (const offset of [1, 59_000, 6 * 60_000, 14 * 60_000]) {
+    assert.equal(
+      nextSubmissionEmailWakeAt(due, empty, hour + offset),
+      hour + 15 * 60_000 + 1000,
+    );
+  }
+});
 
 test("records only aggregates in the workflow and handles disabled or empty queues", async () => {
   for (const ending of ["accepted", "disabled"] as const) {

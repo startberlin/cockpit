@@ -9,7 +9,7 @@ type Queue = Pick<
   "claimNext" | "finish" | "retry"
 >;
 type Send = (claim: JobboardEmailClaim) => Promise<"accepted" | "disabled">;
-export const SUBMISSION_EMAIL_RETRY_SECONDS = 60;
+const SUBMISSION_EMAIL_RETRY_SECONDS = 60;
 
 function providerFailure(error: unknown) {
   const status =
@@ -63,4 +63,29 @@ export async function drainSubmissionEmailQueue(queue: Queue, send: Send) {
     totals[recorded ? outcome : "stale"]++;
   }
   return totals;
+}
+
+export function nextSubmissionEmailWakeAt(
+  dueAt: number | null,
+  totals: Awaited<ReturnType<typeof drainSubmissionEmailQueue>>,
+  now = Date.now(),
+) {
+  if (dueAt === null) return null;
+  let earliest = Math.max(dueAt, now);
+  if (totals.throttled || totals.exhausted) {
+    earliest = Math.max(earliest, now + SUBMISSION_EMAIL_RETRY_SECONDS * 1000);
+  } else if (
+    dueAt <= now &&
+    Object.values(totals).every((count) => count === 0)
+  ) {
+    // SKIP LOCKED can leave an overdue row after an empty batch. Use shared
+    // retry slots so competing wake-ups do not start parallel chains of retries.
+    const overdue = now - dueAt;
+    let interval = 60_000;
+    if (overdue >= 15 * 60_000) interval = 15 * 60_000;
+    else if (overdue >= 5 * 60_000) interval = 5 * 60_000;
+    earliest = (Math.floor(now / interval) + 1) * interval;
+  }
+  // Use one event ID per future second. A full batch can still continue promptly.
+  return (Math.floor(earliest / 1000) + 1) * 1000;
 }
