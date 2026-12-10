@@ -1,11 +1,10 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 import { z } from "zod";
 import db from "@/db";
-import { user as userTable } from "@/db/schema";
+import { updateProfileContact } from "@/db/profile-contact";
 import { PersonalEmailChangedEmail } from "@/emails/admin/personal-email-changed";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -27,50 +26,35 @@ export const changePersonalEmailAction = actionClient
       throw new Error("Not authorized");
     }
 
-    const [existingUser] = await db
-      .select({
-        id: userTable.id,
-        email: userTable.email,
-        personalEmail: userTable.personalEmail,
-        firstName: userTable.firstName,
-        lastName: userTable.lastName,
-        status: userTable.status,
-        department: userTable.department,
-        batchNumber: userTable.batchNumber,
-        legalMembershipState: userTable.legalMembershipState,
-        memberSinceDate: userTable.memberSinceDate,
-      })
-      .from(userTable)
-      .where(eq(userTable.id, parsedInput.userId))
-      .limit(1);
-
-    if (!existingUser) {
-      throw new Error("Not authorized");
-    }
-
+    const existingUser = await db.transaction(async (tx) => {
+      const previous = await updateProfileContact(
+        parsedInput.userId,
+        { personalEmail: parsedInput.personalEmail },
+        tx,
+      );
+      if (previous.personalEmail === parsedInput.personalEmail) return previous;
+      await writeAuditLog(
+        {
+          category: "user",
+          eventType: "user.personal_email_changed",
+          actor: { id: ctx.user.id, name: ctx.user.name },
+          subject: {
+            id: previous.id,
+            name: `${previous.firstName} ${previous.lastName}`.trim(),
+          },
+          metadata: {
+            oldEmail: previous.personalEmail,
+            newEmail: parsedInput.personalEmail,
+          },
+          description: previous.email ?? "",
+        },
+        tx,
+      );
+      return previous;
+    });
     if (parsedInput.personalEmail === existingUser.personalEmail) {
       return { validationError: "New email is the same as the current email." };
     }
-
-    const subjectName =
-      `${existingUser.firstName} ${existingUser.lastName}`.trim();
-
-    await writeAuditLog({
-      category: "user",
-      eventType: "user.personal_email_changed",
-      actor: { id: ctx.user.id, name: ctx.user.name },
-      subject: { id: existingUser.id, name: subjectName },
-      metadata: {
-        oldEmail: existingUser.personalEmail,
-        newEmail: parsedInput.personalEmail,
-      },
-      description: existingUser.email ?? "",
-    });
-
-    await db
-      .update(userTable)
-      .set({ personalEmail: parsedInput.personalEmail })
-      .where(eq(userTable.id, parsedInput.userId));
 
     if (existingUser.personalEmail) {
       const oldRecipients = [

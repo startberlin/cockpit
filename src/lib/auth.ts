@@ -6,6 +6,7 @@ import { schema } from "@/db/schema";
 import { betterAuthUserAdditionalFields } from "@/db/schema/auth-fields";
 import { env } from "@/env";
 import { devLogin } from "@/lib/auth-dev-login";
+import { googleIdentityMatches } from "@/lib/google-workspace/identity";
 
 const googleClientId = env.GOOGLE_CLIENT_ID;
 const googleClientSecret = env.GOOGLE_CLIENT_SECRET;
@@ -20,6 +21,35 @@ export const auth = betterAuth({
   }),
   user: {
     additionalFields: betterAuthUserAdditionalFields,
+    async validateUserInfo({ user, source }) {
+      if (
+        source.oauth?.providerId === "google" &&
+        !(await googleIdentityMatches(
+          user.id,
+          source.oauth.profile?.sub,
+          user.email,
+        ))
+      ) {
+        return {
+          error: "workspace_identity_mismatch",
+          errorDescription:
+            "The Google identity does not match the Cockpit profile.",
+        };
+      }
+    },
+  },
+  databaseHooks: {
+    account: {
+      create: {
+        before: async (account) => {
+          if (
+            account.providerId === "google" &&
+            !(await googleIdentityMatches(account.userId, account.accountId))
+          )
+            return false;
+        },
+      },
+    },
   },
   session: {
     cookieCache: { enabled: false },

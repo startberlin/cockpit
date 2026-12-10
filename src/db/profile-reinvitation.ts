@@ -1,6 +1,11 @@
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type db from "@/db";
 import { readUserAuthority } from "@/db/authority";
+import { hasInFlightPayment } from "@/db/membership-payments";
+import {
+  findReservedAddress,
+  lockInvitationAddresses,
+} from "@/db/profile-contact";
 import { account, session, user } from "@/db/schema/auth";
 import {
   userAccessGrant,
@@ -35,7 +40,7 @@ export async function getReinvitationEligibility(
   email: string | null,
   phase: "prepare" | "deliver",
 ) {
-  const [open, lastDeparture, tenure] = await Promise.all([
+  const [open, lastDeparture, tenure, openPayment] = await Promise.all([
     store.query.membershipTransitionRequest.findFirst({
       columns: { id: true },
       where: and(
@@ -61,6 +66,7 @@ export async function getReinvitationEligibility(
           inArray(legalMembership.status, LIVE_TENURE_STATUSES),
         ),
       }),
+    phase === "prepare" && hasInFlightPayment(userId, store),
   ]);
   let blocked: string | null = null;
   if (open || (lastDeparture && email))
@@ -68,29 +74,10 @@ export async function getReinvitationEligibility(
       "Wait for offboarding to finish, including the scheduled Workspace deletion.";
   else if (tenure)
     blocked = "This profile already has an open legal membership.";
+  else if (openPayment)
+    blocked =
+      "Finance needs to resolve an open payment from the previous membership in Payments before this profile can be reinvited.";
   return { departureId: lastDeparture ? lastDeparture.id : null, blocked };
-}
-
-export async function lockInvitationAddresses(tx: Tx, addresses: string[]) {
-  // Coordinate normal account creation and reservations before either profile
-  // has an email. Sorted locks also cover competing private addresses.
-  const keys = [
-    ...new Set(addresses.map((email) => email.trim().toLowerCase())),
-  ].sort();
-  for (const key of keys)
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
-    );
-}
-
-export async function findReservedAddress(tx: Tx, addresses: string[]) {
-  return tx.query.profileReinvitation.findFirst({
-    columns: { id: true },
-    where: or(
-      inArray(invitation.companyEmail, addresses),
-      inArray(invitation.personalEmail, addresses),
-    ),
-  });
 }
 
 export async function otherProfileUsesAddress(
@@ -272,8 +259,11 @@ export async function prepareReinvitation(
     };
     if (await otherProfileUsesAddress(tx, profile.id, addresses))
       return conflict("An address now belongs to another Cockpit profile.");
-    for (const link of linked) {
-      if (await workspace.exists(link.id))
+    const oldSubjects = new Set(linked.map((link) => link.id));
+    if (profile.googleWorkspaceSubject)
+      oldSubjects.add(profile.googleWorkspaceSubject);
+    for (const subject of oldSubjects) {
+      if (await workspace.exists(subject))
         return conflict(
           "The previous Google identity still exists. Finish offboarding it first.",
         );
@@ -302,7 +292,14 @@ export async function prepareReinvitation(
         ne(account.userId, profile.id),
       ),
     });
-    if (otherOwner)
+    const pinnedOwner = await tx.query.user.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(user.googleWorkspaceSubject, workspaceId),
+        ne(user.id, profile.id),
+      ),
+    });
+    if (otherOwner || pinnedOwner)
       throw new ReinvitationConflict(
         "This Google identity is linked to another Cockpit profile.",
       );
@@ -327,6 +324,7 @@ export async function prepareReinvitation(
       .update(user)
       .set({
         email: current.companyEmail,
+        googleWorkspaceSubject: workspaceId,
         personalEmail: current.personalEmail,
         emailVerified: false,
         status: "supporting_alumni",

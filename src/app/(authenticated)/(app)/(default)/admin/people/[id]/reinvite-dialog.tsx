@@ -2,10 +2,14 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useHookFormAction } from "@next-safe-action/adapter-react-hook-form/hooks";
+import { Info, TriangleAlert } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { Controller } from "react-hook-form";
 import { toast } from "sonner";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   DialogContent,
   DialogDescription,
@@ -13,8 +17,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  Field,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { reinviteProfileSchema } from "@/lib/profile-reinvitation";
 import { reinviteProfileAction } from "./reinvite-action";
 
@@ -81,46 +90,73 @@ export function ReinviteDialog({
         </DialogDescription>
       </DialogHeader>
       {details.blocked ? (
-        <p role="status">{details.blocked}</p>
+        <Alert role="status">
+          <Info />
+          <AlertDescription>{details.blocked}</AlertDescription>
+        </Alert>
       ) : (
-        <form className="space-y-4" onSubmit={handleSubmitWithAction}>
-          <div className="space-y-2">
-            <Label htmlFor="reinvite-personal">Confirmed private email</Label>
-            <Input
-              id="reinvite-personal"
-              type="email"
-              readOnly={details.pending}
-              {...form.register("personalEmail")}
+        <form className="space-y-6" onSubmit={handleSubmitWithAction}>
+          <FieldGroup>
+            <Field data-invalid={!!form.formState.errors.personalEmail}>
+              <FieldLabel htmlFor="reinvite-personal">
+                Confirmed private email
+              </FieldLabel>
+              <Input
+                id="reinvite-personal"
+                type="email"
+                autoComplete="off"
+                readOnly={details.pending}
+                disabled={action.isPending}
+                aria-invalid={!!form.formState.errors.personalEmail}
+                {...form.register("personalEmail")}
+              />
+              <FieldError errors={[form.formState.errors.personalEmail]} />
+            </Field>
+            <Field data-invalid={!!form.formState.errors.companyEmail}>
+              <FieldLabel htmlFor="reinvite-company">START email</FieldLabel>
+              <Input
+                id="reinvite-company"
+                type="email"
+                autoComplete="off"
+                readOnly={details.pending}
+                disabled={action.isPending}
+                aria-invalid={!!form.formState.errors.companyEmail}
+                {...form.register("companyEmail")}
+              />
+              <FieldError errors={[form.formState.errors.companyEmail]} />
+            </Field>
+            <Controller
+              control={form.control}
+              name="confirmed"
+              render={({ field, fieldState }) => (
+                <Field
+                  orientation="horizontal"
+                  data-invalid={fieldState.invalid}
+                >
+                  <Checkbox
+                    id="reinvite-confirm"
+                    ref={field.ref}
+                    name={field.name}
+                    checked={field.value}
+                    onBlur={field.onBlur}
+                    disabled={action.isPending}
+                    onCheckedChange={(checked) =>
+                      field.onChange(checked === true)
+                    }
+                  />
+                  <FieldLabel htmlFor="reinvite-confirm">
+                    I have verified this person's identity and private address.
+                    Send their sign-in details to that address.
+                  </FieldLabel>
+                </Field>
+              )}
             />
-            {form.formState.errors.personalEmail && (
-              <p role="alert">{form.formState.errors.personalEmail.message}</p>
-            )}
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="reinvite-company">START email</Label>
-            <Input
-              id="reinvite-company"
-              type="email"
-              readOnly={details.pending}
-              {...form.register("companyEmail")}
-            />
-            {form.formState.errors.companyEmail && (
-              <p role="alert">{form.formState.errors.companyEmail.message}</p>
-            )}
-          </div>
-          <label className="flex items-start gap-2 text-sm">
-            <input
-              type="checkbox"
-              className="mt-1"
-              {...form.register("confirmed")}
-            />
-            I have verified this person's identity and private address. Send
-            their sign-in details to that address.
-          </label>
+          </FieldGroup>
           {problem && (
-            <p role="alert" className="text-sm text-destructive">
-              {problem}
-            </p>
+            <Alert variant="destructive">
+              <TriangleAlert />
+              <AlertDescription>{problem}</AlertDescription>
+            </Alert>
           )}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={close}>

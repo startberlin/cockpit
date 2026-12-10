@@ -584,7 +584,12 @@ it("reinvites the same former profile through the admin action and welcome workf
       };
       await finishWorkspaceDeparture(db, departure, {
         workspaceId: uid("old-google-id"),
-        lookup: async () => assert.fail(),
+        lookup: async () => ({
+          id: uid("old-google-id"),
+          primaryEmail: input.companyEmail,
+          creationTime: "2001-01-01",
+          suspended: true,
+        }),
         remove: async (id) => {
           deleted.push(id);
         },
@@ -858,6 +863,12 @@ it("reinvites the same former profile through the admin action and welcome workf
         creationTime: "2001-01-01",
         suspended: false,
       };
+      await db.insert(account).values({
+        id: uid("legacy-google-link"),
+        userId: input.userId,
+        providerId: "google",
+        accountId: candidate.id,
+      });
       const removed: string[] = [];
       const legacy = {
         workspaceId: undefined,

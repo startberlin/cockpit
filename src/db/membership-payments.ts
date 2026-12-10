@@ -53,8 +53,11 @@ export async function isMemberCovered(userId: string): Promise<boolean> {
   return row !== undefined;
 }
 
-export async function hasInFlightPayment(userId: string): Promise<boolean> {
-  const row = await db.query.membershipPayments.findFirst({
+export async function hasInFlightPayment(
+  userId: string,
+  store: Pick<typeof db, "query"> = db,
+): Promise<boolean> {
+  const row = await store.query.membershipPayments.findFirst({
     where: and(
       eq(membershipPayments.userId, userId),
       inArray(membershipPayments.status, IN_FLIGHT_STATUSES),
@@ -412,6 +415,7 @@ export async function getActivePaymentTerm(userId: string): Promise<{
 export async function batchCreateProposedPayments(
   members: Array<{
     id: string;
+    gocardlessMandateId: string;
     lastActivationDate: string | null;
     batchStartDate?: string | null;
   }>,
@@ -448,6 +452,40 @@ export async function batchCreateProposedPayments(
     };
   });
 
-  await db.insert(membershipPayments).values(rows).onConflictDoNothing();
-  return rows.length;
+  // An old cron selection must not enqueue a proposal after an offboarding
+  // or against a newly established mandate on the same Cockpit profile.
+  const selectedMandates = new Map(
+    members.map((member) => [member.id, member.gocardlessMandateId]),
+  );
+  return db.transaction(async (tx) => {
+    const current = await tx
+      .select({ id: user.id, mandate: user.gocardlessMandateId })
+      .from(user)
+      .where(
+        and(
+          inArray(user.id, [...selectedMandates.keys()]),
+          inArray(user.status, ["member", "supporting_alumni"]),
+          eq(user.legalMembershipState, "active_member"),
+        ),
+      )
+      .orderBy(user.id)
+      .for("update");
+    const eligible = new Set(
+      current
+        .filter(
+          (person) =>
+            person.mandate &&
+            person.mandate === selectedMandates.get(person.id),
+        )
+        .map((person) => person.id),
+    );
+    const due = rows.filter((row) => eligible.has(row.userId));
+    if (!due.length) return 0;
+    const inserted = await tx
+      .insert(membershipPayments)
+      .values(due)
+      .onConflictDoNothing()
+      .returning({ id: membershipPayments.id });
+    return inserted.length;
+  });
 }

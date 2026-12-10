@@ -1,10 +1,8 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { redirect } from "next/navigation";
 import { after } from "next/server";
-import db from "@/db";
-import { user as userTable } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { actionClient } from "@/lib/action-client";
 import { track } from "@/lib/posthog-server";
 import { stepMasterDataSchema } from "../onboarding-validation";
@@ -18,15 +16,12 @@ export const completeOnboardingMasterDataStep = actionClient
       redirect("/auth");
     }
 
-    await db
-      .update(userTable)
-      .set({
-        personalEmail: parsedInput.personalEmail,
-        phone: parsedInput.phone,
-        birthDate: parsedInput.birthDate,
-        dataLastConfirmedAt: new Date(),
-      })
-      .where(eq(userTable.id, user.id));
+    await updateProfileContact(user.id, {
+      personalEmail: parsedInput.personalEmail,
+      phone: parsedInput.phone,
+      birthDate: parsedInput.birthDate,
+      dataLastConfirmedAt: new Date(),
+    });
 
     after(() =>
       track({

@@ -1,4 +1,5 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
+import { NonRetriableError } from "inngest";
 import db from "@/db";
 import { createProposedPayment } from "@/db/membership-payments";
 import { user } from "@/db/schema/auth";
@@ -13,6 +14,48 @@ import {
 } from "@/lib/legal-documents/drive-archive";
 import { renderAdmissionConfirmationTemplate } from "@/lib/legal-documents/templates/admission-confirmation";
 import { archiveMembershipApplicationPdf } from "./lib/archive-application-pdf";
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// Later steps can outlive a previously checkpointed activation. Lock the same
+// person and the precise tenure before issuing payments or disclosing documents.
+async function withActiveReconfirmation<T>(
+  userId: string,
+  legalMembershipId: string,
+  work: (tx: Tx, email: string) => Promise<T>,
+) {
+  return db.transaction(async (tx) => {
+    const [person] = await tx
+      .select({
+        email: user.email,
+        status: user.status,
+        legal: user.legalMembershipState,
+      })
+      .from(user)
+      .where(eq(user.id, userId))
+      .for("update");
+    const [term] = await tx
+      .select({ id: legalMembership.id })
+      .from(legalMembership)
+      .where(
+        and(
+          eq(legalMembership.id, legalMembershipId),
+          eq(legalMembership.userId, userId),
+          eq(legalMembership.status, "active"),
+          isNull(legalMembership.endedAt),
+        ),
+      )
+      .for("update");
+    if (
+      !term ||
+      !person?.email ||
+      person.legal !== "active_member" ||
+      !["member", "supporting_alumni"].includes(person.status)
+    )
+      throw new NonRetriableError("The reconfirmed membership has ended.");
+    return work(tx, person.email);
+  });
+}
 
 export const membershipReconfirmationWorkflow = inngest.createFunction(
   {
@@ -209,12 +252,20 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
     });
 
     await step.run("write-audit-log-reconfirmed", async () => {
-      await writeAuditLog({
-        category: "membership",
-        eventType: "membership.reconfirmation_completed",
-        subject: { id: subjectData.userId, name: subjectName },
-        metadata: { legalMembershipId },
-      });
+      await withActiveReconfirmation(
+        subjectData.userId,
+        legalMembershipId,
+        (tx) =>
+          writeAuditLog(
+            {
+              category: "membership",
+              eventType: "membership.reconfirmation_completed",
+              subject: { id: subjectData.userId, name: subjectName },
+              metadata: { legalMembershipId },
+            },
+            tx,
+          ),
+      );
     });
 
     // Step 4: Create the first proposed membership payment. The finance digest
@@ -233,7 +284,11 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         }
       }
 
-      await createProposedPayment(subjectData.userId, activationDate);
+      await withActiveReconfirmation(
+        subjectData.userId,
+        legalMembershipId,
+        (tx) => createProposedPayment(subjectData.userId, activationDate, tx),
+      );
     });
 
     // Step 5: Archive the admission confirmation PDF.
@@ -260,13 +315,18 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
 
         const buffer = Buffer.from(await renderToBuffer(element));
 
-        return archiveLegalDocument({
+        return withActiveReconfirmation(
+          subjectData.userId,
           legalMembershipId,
-          buffer,
-          fileName: `admission-confirmation-${subjectData.firstName}-${subjectData.lastName}-${legalMembershipId}.pdf`,
-          firstName: subjectData.firstName,
-          lastName: subjectData.lastName,
-        });
+          () =>
+            archiveLegalDocument({
+              legalMembershipId,
+              buffer,
+              fileName: `admission-confirmation-${subjectData.firstName}-${subjectData.lastName}-${legalMembershipId}.pdf`,
+              firstName: subjectData.firstName,
+              lastName: subjectData.lastName,
+            }),
+        );
       },
     );
 
@@ -276,7 +336,9 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         throw new Error(`Missing email for user ${subjectData.userId}`);
       }
 
-      const attachments = [];
+      const attachments: NonNullable<
+        Parameters<typeof sendEmail>[0]["attachments"]
+      > = [];
 
       if (applicationFileDriveId) {
         attachments.push({
@@ -294,15 +356,25 @@ export const membershipReconfirmationWorkflow = inngest.createFunction(
         });
       }
 
-      await sendEmail({
-        from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-        to: subjectData.email,
-        subject: "Your START Berlin membership is active",
-        react: MembershipAdmissionConfirmedEmail({
-          firstName: subjectData.firstName,
-        }),
-        attachments: attachments.length > 0 ? attachments : undefined,
-      });
+      await withActiveReconfirmation(
+        subjectData.userId,
+        legalMembershipId,
+        async (_tx, email) => {
+          if (email !== subjectData.email)
+            throw new NonRetriableError(
+              "The reconfirmation recipient changed.",
+            );
+          await sendEmail({
+            from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+            to: subjectData.email,
+            subject: "Your START Berlin membership is active",
+            react: MembershipAdmissionConfirmedEmail({
+              firstName: subjectData.firstName,
+            }),
+            attachments: attachments.length > 0 ? attachments : undefined,
+          });
+        },
+      );
     });
 
     return { outcome: "reconfirmed", legalMembershipId };

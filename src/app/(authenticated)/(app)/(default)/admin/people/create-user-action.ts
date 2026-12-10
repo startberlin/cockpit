@@ -6,7 +6,7 @@ import db from "@/db";
 import {
   findReservedAddress,
   lockInvitationAddresses,
-} from "@/db/profile-reinvitation";
+} from "@/db/profile-contact";
 import { user as userTable } from "@/db/schema/auth";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";

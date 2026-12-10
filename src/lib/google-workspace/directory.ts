@@ -8,6 +8,7 @@ const DIRECTORY_SCOPE = "https://www.googleapis.com/auth/admin.directory.user";
 const GROUP_SCOPE = "https://www.googleapis.com/auth/admin.directory.group";
 
 export interface WorkspaceUserCandidate {
+  etag?: string;
   id: string;
   primaryEmail: string;
   name: string;
@@ -38,6 +39,7 @@ function toCandidate(
 
   return {
     id: user.id,
+    etag: user.etag ?? undefined,
     primaryEmail: user.primaryEmail,
     name: fullName || user.primaryEmail,
     givenName,
@@ -120,7 +122,10 @@ export async function findWorkspaceUserByEmail(email: string) {
   return await getWorkspaceUser(email.toLowerCase());
 }
 
-export async function suspendWorkspaceUser(email: string): Promise<void> {
+export async function suspendWorkspaceUser(
+  email: string,
+  etag?: string,
+): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
       `[google-workspace disabled] suspendWorkspaceUser(${email}) — skipped`,
@@ -135,11 +140,14 @@ export async function suspendWorkspaceUser(email: string): Promise<void> {
       userKey: email,
       requestBody: { suspended: true },
     },
-    { timeout: 15_000 },
+    { timeout: 15_000, headers: etag ? { "If-Match": etag } : undefined },
   );
 }
 
-export async function deleteWorkspaceUser(email: string): Promise<void> {
+export async function deleteWorkspaceUser(
+  email: string,
+  etag?: string,
+): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
       `[google-workspace disabled] deleteWorkspaceUser(${email}) — skipped`,
@@ -150,7 +158,10 @@ export async function deleteWorkspaceUser(email: string): Promise<void> {
   const admin = getDirectoryClient();
 
   try {
-    await admin.users.delete({ userKey: email }, { timeout: 15_000 });
+    await admin.users.delete(
+      { userKey: email },
+      { timeout: 15_000, headers: etag ? { "If-Match": etag } : undefined },
+    );
   } catch (error) {
     if (error instanceof Common.GaxiosError && error.response?.status === 404) {
       return;

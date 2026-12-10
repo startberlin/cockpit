@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { after } from "next/server";
 import { returnValidationErrors } from "next-safe-action";
 import db from "@/db";
-import { user as userTable } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { membershipApplication } from "@/db/schema/membership-application";
 import { actionClient } from "@/lib/action-client";
 import { newId } from "@/lib/id";
@@ -35,9 +35,9 @@ export const saveApplicationPersonalInfoAction = actionClient
         });
       }
 
-      await tx
-        .update(userTable)
-        .set({
+      await updateProfileContact(
+        user.id,
+        {
           personalEmail: parsedInput.personalEmail,
           phone: parsedInput.phone,
           street: parsedInput.street,
@@ -47,8 +47,9 @@ export const saveApplicationPersonalInfoAction = actionClient
           country: parsedInput.country,
           birthDate: parsedInput.birthDate,
           dataLastConfirmedAt: new Date(),
-        })
-        .where(eq(userTable.id, user.id));
+        },
+        tx,
+      );
 
       await tx
         .insert(membershipApplication)

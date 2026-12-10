@@ -1,7 +1,7 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import { NonRetriableError } from "inngest";
 import type db from "@/db";
-import { user } from "@/db/schema/auth";
+import { account, user } from "@/db/schema/auth";
 import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
 import type { WorkspaceUserCandidate } from "@/lib/google-workspace/directory";
 
@@ -67,14 +67,94 @@ type Lookup = (
   key: string,
 ) => Promise<Pick<
   WorkspaceUserCandidate,
-  "id" | "primaryEmail" | "creationTime" | "suspended"
+  "id" | "primaryEmail" | "creationTime" | "suspended" | "etag"
 > | null>;
+
+// A checkpoint, the durable pin and any OAuth links must all name the same
+// subject. Address reassignment or a Directory rename requires operator review.
+async function departingIdentity(
+  tx: Tx,
+  departure: Departure,
+  pinned: string | null,
+  checkpoint: string | null | undefined,
+  requestedAt: Date,
+  lookup: Lookup,
+  final: boolean,
+) {
+  if (!departure.startEmail) return null;
+  const links = await tx
+    .select({ id: account.accountId })
+    .from(account)
+    .where(
+      and(
+        eq(account.userId, departure.userId),
+        eq(account.providerId, "google"),
+      ),
+    );
+  const ids = new Set(links.map((link) => link.id));
+  if (pinned) ids.add(pinned);
+  if (checkpoint) ids.add(checkpoint);
+  if (ids.size > 1)
+    throw new Error(
+      "Conflicting Google identities. Review the departure in Workspace.",
+    );
+  const [expected] = ids;
+  const byEmail = await lookup(departure.startEmail);
+  const candidate = expected ? await lookup(expected) : byEmail;
+  if (!candidate && !byEmail) return null; // Already gone, including a retry after a successful delete.
+  if (
+    !candidate ||
+    !byEmail ||
+    byEmail.id !== candidate.id ||
+    (expected && candidate.id !== expected) ||
+    candidate.primaryEmail.toLowerCase() !== departure.startEmail.toLowerCase()
+  ) {
+    throw new Error(
+      "The Workspace subject or primary address has changed. Review the departure.",
+    );
+  }
+  if (final && !expected)
+    throw new Error(
+      "No saved Google subject confirms ownership. Review the departure.",
+    );
+  if (
+    !candidate.creationTime ||
+    !(new Date(candidate.creationTime) <= requestedAt)
+  )
+    throw new Error(
+      "Cannot verify the age of the departing Workspace account.",
+    );
+  const [otherLink, otherPin] = await Promise.all([
+    tx.query.account.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(account.providerId, "google"),
+        eq(account.accountId, candidate.id),
+        ne(account.userId, departure.userId),
+      ),
+    }),
+    tx.query.user.findFirst({
+      columns: { id: true },
+      where: and(
+        eq(user.googleWorkspaceSubject, candidate.id),
+        ne(user.id, departure.userId),
+      ),
+    }),
+  ]);
+  if (otherLink || otherPin)
+    throw new Error(
+      "Another Cockpit profile owns this Google subject. Review the departure.",
+    );
+  if (final && !candidate.suspended)
+    throw new Error("The departing Workspace account is no longer suspended.");
+  return candidate;
+}
 
 export async function suspendDepartingAccount(
   store: Database,
   departure: Departure,
   lookup: Lookup,
-  suspend: (id: string) => Promise<void>,
+  suspend: (id: string, etag?: string) => Promise<void>,
 ) {
   return store.transaction(async (tx) => {
     const request = await lockOpenDeparture(
@@ -84,7 +164,7 @@ export async function suspendDepartingAccount(
     );
     if (!departure.startEmail) return { workspaceId: null };
     const current = await tx.query.user.findFirst({
-      columns: { email: true, status: true },
+      columns: { email: true, status: true, googleWorkspaceSubject: true },
       where: eq(user.id, departure.userId),
     });
     if (
@@ -92,20 +172,17 @@ export async function suspendDepartingAccount(
       current.email !== departure.startEmail
     )
       return { workspaceId: null };
-    const candidate = await lookup(departure.startEmail);
-    if (
-      !candidate ||
-      candidate.primaryEmail.toLowerCase() !==
-        departure.startEmail.toLowerCase()
-    )
-      return { workspaceId: null };
-    if (!candidate.creationTime)
-      throw new Error(
-        "Cannot verify the age of the departing Workspace account.",
-      );
-    if (new Date(candidate.creationTime) > request.requestedAt)
-      return { workspaceId: null };
-    await suspend(candidate.id);
+    const candidate = await departingIdentity(
+      tx,
+      departure,
+      current.googleWorkspaceSubject,
+      undefined,
+      request.requestedAt,
+      lookup,
+      false,
+    );
+    if (!candidate) return { workspaceId: null };
+    if (!candidate.suspended) await suspend(candidate.id, candidate.etag);
     return { workspaceId: candidate.id };
   });
 }
@@ -118,12 +195,16 @@ export async function finishWorkspaceDeparture(
   cleanup?: {
     workspaceId: string | null | undefined;
     lookup: Lookup;
-    remove: (id: string) => Promise<void>;
+    remove: (id: string, etag?: string) => Promise<void>;
   },
 ) {
   await store.transaction(async (tx) => {
     const [profile] = await tx
-      .select({ status: user.status, email: user.email })
+      .select({
+        status: user.status,
+        email: user.email,
+        subject: user.googleWorkspaceSubject,
+      })
       .from(user)
       .where(eq(user.id, departure.userId))
       .for("update");
@@ -147,29 +228,16 @@ export async function finishWorkspaceDeparture(
     )
       return;
     if (cleanup) {
-      let id = cleanup.workspaceId;
-      // Runs already sleeping at deploy time did not checkpoint Google's ID.
-      // Only accept the old, suspended primary account in that case.
-      if (id === undefined) {
-        const candidate = await cleanup.lookup(departure.startEmail);
-        if (
-          candidate?.primaryEmail.toLowerCase() ===
-          departure.startEmail.toLowerCase()
-        ) {
-          if (!candidate.creationTime)
-            throw new Error(
-              "Cannot verify the age of the departing Workspace account.",
-            );
-          if (new Date(candidate.creationTime) <= latest.requestedAt) {
-            if (!candidate.suspended)
-              throw new Error(
-                "The departing Workspace account is no longer suspended.",
-              );
-            id = candidate.id;
-          }
-        }
-      }
-      if (id) await cleanup.remove(id);
+      const account = await departingIdentity(
+        tx,
+        departure,
+        profile.subject,
+        cleanup.workspaceId,
+        latest.requestedAt,
+        cleanup.lookup,
+        true,
+      );
+      if (account) await cleanup.remove(account.id, account.etag);
     }
     await tx
       .update(user)

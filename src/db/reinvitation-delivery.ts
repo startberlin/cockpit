@@ -28,6 +28,7 @@ async function currentDelivery(tx: Tx, event: InvitationEvent) {
   if (
     !current?.workspaceId ||
     profile?.status !== "supporting_alumni" ||
+    profile.googleWorkspaceSubject !== current.workspaceId ||
     current.companyEmail !== profile.email ||
     current.personalEmail !== profile.personalEmail
   )

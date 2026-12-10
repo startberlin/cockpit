@@ -1,11 +1,9 @@
 "use server";
 
-import { eq } from "drizzle-orm";
 import { after } from "next/server";
 import { z } from "zod";
-import db from "@/db";
 import { createTransitionRequest } from "@/db/membership-transitions";
-import { user } from "@/db/schema/auth";
+import { updateProfileContact } from "@/db/profile-contact";
 import { actionClient } from "@/lib/action-client";
 import { events, inngest } from "@/lib/inngest";
 import { track } from "@/lib/posthog-server";
@@ -32,10 +30,9 @@ export const requestTransitionAction = actionClient
     }
 
     if (parsedInput.personalEmail) {
-      await db
-        .update(user)
-        .set({ personalEmail: parsedInput.personalEmail })
-        .where(eq(user.id, currentUser.id));
+      await updateProfileContact(currentUser.id, {
+        personalEmail: parsedInput.personalEmail,
+      });
     }
 
     const personalEmailForNotification =
