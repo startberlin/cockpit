@@ -1792,6 +1792,205 @@ it("reinvites the same former profile through the admin action and welcome workf
   );
 
   await t.test(
+    "Finance can cancel a former member's uncharged proposal and bill from readmission",
+    async () => {
+      const payments = load(
+        "./membership-payments",
+      ) as typeof import("./membership-payments");
+      const { cancelProposalAction: cancel } = load(
+        "@/app/(authenticated)/(app)/(default)/payments/cancel-proposal-action",
+      );
+      const { declineAction: waive } = load(
+        "@/app/(authenticated)/(app)/(default)/payments/decline-action",
+      );
+      type Charge = Parameters<
+        typeof import("@/lib/gocardless/payments").createOneTimePayment
+      >[0];
+      const charges: Charge[] = [];
+      stubs["@/lib/gocardless/payments"] = {
+        createOneTimePayment: async (charge: Charge) => {
+          charges.push(charge);
+          return { id: uid("simulated-collection") };
+        },
+      };
+      const { chargeAction: charge } = load(
+        "@/app/(authenticated)/(app)/(default)/payments/charge-action",
+      );
+      const input = await former("cancel-old-fee");
+      const old = await payments.createProposedPayment(
+        input.userId,
+        "2090-01-16",
+      );
+      const decision = { id: old.id, reason: "  Previous membership ended  " };
+      assert.equal(
+        (await payments.getProposedPayments()).find((p) => p.id === old.id)
+          ?.canCancelProposal,
+        true,
+      );
+      assert.match((await submit(input)).error ?? "", /Finance/);
+
+      // Managing people alone does not grant Finance authority.
+      await assert.rejects(cancel(decision), /authorized/);
+      await db
+        .insert(userAccessGrant)
+        .values({ userId: actorId, grant: "finance_admin" });
+      await assert.rejects(cancel({ ...decision, reason: " " }));
+      assert.equal((await payments.getPaymentById(old.id))?.status, "proposed");
+
+      const effectsBefore = [directory.size, messages.length, events.length];
+      const attempts = await Promise.allSettled([
+        cancel(decision),
+        cancel(decision),
+      ]);
+      assert.equal(attempts.filter((a) => a.status === "fulfilled").length, 1);
+      const audits = await db
+        .select()
+        .from(auditLog)
+        .where(eq(auditLog.subjectId, input.userId));
+      const receipts = audits.filter(
+        (a) => a.eventType === "payment.proposal_cancelled",
+      );
+      assert.equal(receipts.length, 1);
+      assert.equal(receipts[0].actorId, actorId);
+      assert.equal(receipts[0].description, decision.reason.trim());
+      assert.equal(receipts[0].metadata.paymentId, old.id);
+      assert.equal(
+        (await payments.getPaymentById(old.id))?.gocardlessPaymentId,
+        null,
+      );
+      assert.equal(await payments.isMemberCovered(input.userId), false);
+      assert.deepEqual(
+        [directory.size, messages.length, events.length],
+        effectsBefore,
+      );
+      assert.equal(
+        (await payments.getMembersNeedingProposal(db, [input.userId])).length,
+        0,
+      );
+      assert.deepEqual(await submit(input), { error: null });
+
+      const admitted = new Date();
+      admitted.setUTCDate(admitted.getUTCDate() - 3);
+      const admissionDate = admitted.toISOString().slice(0, 10);
+      await db.insert(legalMembership).values({
+        id: uid("fresh-fee-term"),
+        userId: input.userId,
+        status: "active",
+        startedAt: admitted,
+        activatedAt: admitted,
+      });
+      await db
+        .update(user)
+        .set({ legalMembershipState: "active_member" })
+        .where(eq(user.id, input.userId));
+      assert.equal(
+        (await payments.getMembersNeedingProposal(db, [input.userId])).length,
+        0,
+      );
+      await db
+        .update(user)
+        .set({ gocardlessMandateId: uid("fresh-fee-mandate") })
+        .where(eq(user.id, input.userId));
+      const eligible = await payments.getMembersNeedingProposal(db, [
+        input.userId,
+      ]);
+      assert.equal(await payments.batchCreateProposedPayments(eligible), 1);
+      assert.equal(await payments.batchCreateProposedPayments(eligible), 0);
+      const history = await db
+        .select()
+        .from(membershipPayments)
+        .where(eq(membershipPayments.userId, input.userId));
+      assert.equal(history.length, 2);
+      assert.equal(history.find((p) => p.id === old.id)?.status, "cancelled");
+      assert.equal(
+        history.find((p) => p.id === old.id)?.activationDate,
+        "2090-01-16",
+      );
+      const newFee = history.find((p) => p.status === "proposed");
+      assert.equal(newFee?.activationDate, admissionDate);
+      assert.equal(newFee?.amount, 4000);
+      assert.equal(newFee?.gocardlessPaymentId, null);
+
+      assert.deepEqual(charges, []);
+      assert.ok(newFee);
+      await charge({ id: newFee.id });
+      await charge({ id: newFee.id });
+      assert.deepEqual(charges, [
+        {
+          mandateId: uid("fresh-fee-mandate"),
+          amount: 4000,
+          idempotencyKey: newFee.id,
+        },
+      ]);
+
+      const waived = await former("waived-fee", {
+        status: "alumni",
+        legalMembershipState: "not_member",
+      });
+      const waivedFee = await payments.createProposedPayment(
+        waived.userId,
+        "2090-01-16",
+      );
+      assert.equal(
+        (await payments.getProposedPayments()).find(
+          (p) => p.id === waivedFee.id,
+        )?.canCancelProposal,
+        true,
+      );
+      await waive({ id: waivedFee.id, reason: "Fee waived by Finance" });
+      await assert.rejects(
+        cancel({ ...decision, id: waivedFee.id }),
+        /no longer available/,
+      );
+      assert.equal(await payments.isMemberCovered(waived.userId), true);
+    },
+  );
+
+  await t.test(
+    "cannot cancel a current member's proposal or a payment already with the provider",
+    async () => {
+      const { cancelProposalAction: cancel } = load(
+        "@/app/(authenticated)/(app)/(default)/payments/cancel-proposal-action",
+      );
+      const payments = load(
+        "./membership-payments",
+      ) as typeof import("./membership-payments");
+      for (const [status, legal, paymentStatus, providerId] of [
+        ["supporting_alumni", "active_member", "proposed", null],
+        ["cancelled", "active_member", "proposed", null],
+        ["member", "not_member", "proposed", null],
+        ["alumni", "former_member", "proposed", uid("external-proposal")],
+        ["cancelled", "former_member", "pending", null],
+        ["cancelled", "former_member", "submitted", uid("external-payment")],
+      ] as const) {
+        const input = await former(
+          `guard-${status}-${legal}-${paymentStatus}`,
+          { status, legalMembershipState: legal },
+        );
+        const id = uid(`guard-fee-${input.userId}`);
+        await db.insert(membershipPayments).values({
+          id,
+          userId: input.userId,
+          status: paymentStatus,
+          activationDate: "2001-01-16",
+          gocardlessPaymentId: providerId,
+        });
+        const visible = (await payments.getProposedPayments()).find(
+          (row) => row.id === id,
+        );
+        assert.equal(visible?.canCancelProposal ?? false, false);
+        await assert.rejects(
+          cancel({ id, reason: "Attempt from a stale drawer" }),
+          /no longer available/,
+        );
+        const stored = await payments.getPaymentById(id);
+        assert.equal(stored?.status, paymentStatus);
+        assert.equal(stored?.gocardlessPaymentId, providerId);
+      }
+    },
+  );
+
+  await t.test(
     "a returned legacy alumnus with only an old batch starts at the new admission, without a backdated follow-up",
     async () => {
       const payments = load(

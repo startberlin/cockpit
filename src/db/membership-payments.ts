@@ -1,4 +1,14 @@
-import { and, count, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { newId } from "@/lib/id";
 import { unaccentSearch } from "@/lib/search";
 import db from ".";
@@ -172,12 +182,51 @@ export interface MembershipPaymentCycleWithUser extends MembershipPaymentCycle {
   gocardlessCustomerId: string | null;
 }
 
+export type ProposedPaymentWithUser = MembershipPaymentCycleWithUser & {
+  canCancelProposal: boolean;
+};
+
+// The same predicate controls the Finance drawer and the locked write.
+const cancellableFormerProposal = and(
+  eq(membershipPayments.status, "proposed"),
+  isNull(membershipPayments.gocardlessPaymentId),
+  inArray(user.status, ["alumni", "cancelled"]),
+  ne(user.legalMembershipState, "active_member"),
+);
+
+export async function cancelFormerPaymentProposal(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  id: string,
+) {
+  const [proposal] = await tx
+    .select({
+      userId: user.id,
+      userName: user.name,
+      activationDate: membershipPayments.activationDate,
+      amount: membershipPayments.amount,
+    })
+    .from(user)
+    .innerJoin(membershipPayments, eq(membershipPayments.userId, user.id))
+    .where(and(eq(membershipPayments.id, id), cancellableFormerProposal))
+    .for("update");
+  if (!proposal) return null;
+
+  await tx
+    .update(membershipPayments)
+    .set({ status: "cancelled" })
+    .where(eq(membershipPayments.id, id));
+  return proposal;
+}
+
 export async function getProposedPayments(opts?: {
   requireMandate?: boolean;
-}): Promise<MembershipPaymentCycleWithUser[]> {
+}): Promise<ProposedPaymentWithUser[]> {
   const today = new Date().toISOString().slice(0, 10);
   return db
-    .select(userPaymentColumns)
+    .select({
+      ...userPaymentColumns,
+      canCancelProposal: sql<boolean>`${cancellableFormerProposal}`,
+    })
     .from(membershipPayments)
     .innerJoin(user, eq(user.id, membershipPayments.userId))
     .where(
@@ -465,32 +514,21 @@ export async function batchCreateProposedPayments(
     if (!eligible.length) return 0;
     const today = new Date().toISOString().slice(0, 10);
     const due = eligible.map((m) => {
-      let activationDate: string;
+      // Readmission starts a fresh cycle even if the new mandate arrives later.
+      let activationDate = m.returnAdmissionDate ?? m.batchStartDate ?? today;
       if (m.lastActivationDate) {
-        const d = new Date(m.lastActivationDate);
-        d.setFullYear(d.getFullYear() + 1);
-        activationDate = d.toISOString().slice(0, 10);
-      } else if (m.batchStartDate) {
-        // First proposal for a member finishing onboarding. Anchor their payment
-        // cycle to the date they joined START Berlin (their batch start date) so
-        // everyone in the same batch shares one payment cycle. The first fee
-        // covers their first year (batch start → +1 year). Onboarding completes
-        // after the batch has already started, so this date is normally in the
-        // past — which is intended: the proposal is immediately due and collected
-        // once the member's mandate is set up, rather than being anchored to the
-        // arbitrary day they legally became a member. Renewals then fall on the
-        // batch anniversary (lastActivationDate + 1 year).
-        activationDate = m.batchStartDate;
-      } else {
-        activationDate = today;
+        const renewal = new Date(m.lastActivationDate);
+        renewal.setUTCFullYear(renewal.getUTCFullYear() + 1);
+        const renewalDate = renewal.toISOString().slice(0, 10);
+        activationDate =
+          m.returnAdmissionDate && m.returnAdmissionDate > renewalDate
+            ? m.returnAdmissionDate
+            : renewalDate;
       }
       return {
         id: newId("membershipPaymentCycle"),
         userId: m.id,
-        activationDate:
-          m.returnAdmissionDate && m.returnAdmissionDate > activationDate
-            ? m.returnAdmissionDate
-            : activationDate,
+        activationDate,
         status: "proposed" as const,
         amount: 4000,
       };
