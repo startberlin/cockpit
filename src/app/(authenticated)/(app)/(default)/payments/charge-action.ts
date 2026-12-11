@@ -5,7 +5,11 @@ import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 import { z } from "zod";
 import db from "@/db";
-import { advancePaymentStatus, getPaymentById } from "@/db/membership-payments";
+import {
+  advancePaymentStatus,
+  getClosedProposalNotice,
+  getPaymentById,
+} from "@/db/membership-payments";
 import { user } from "@/db/schema/auth";
 import { membershipPayments } from "@/db/schema/membership-payments";
 import { actionClient } from "@/lib/action-client";
@@ -37,7 +41,10 @@ export const chargeAction = actionClient
     // Returns false if another concurrent request already claimed it.
     const claimed = await advancePaymentStatus(row.id, "proposed", "pending");
     if (!claimed) {
-      return { alreadyProcessed: true };
+      return {
+        alreadyProcessed: true,
+        notice: await getClosedProposalNotice(row.id),
+      };
     }
 
     const member = await db.query.user.findFirst({
@@ -106,5 +113,5 @@ export const chargeAction = actionClient
       );
     }
 
-    return { alreadyProcessed: false };
+    return { alreadyProcessed: false, notice: null };
   });
