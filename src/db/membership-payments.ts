@@ -14,6 +14,7 @@ import { unaccentSearch } from "@/lib/search";
 import db from ".";
 import { user } from "./schema/auth";
 import { batch } from "./schema/batch";
+import { legalMembership } from "./schema/legal-membership";
 import type {
   MembershipPaymentCycle,
   MembershipPaymentCycleStatus,
@@ -49,17 +50,49 @@ export const ALL_HISTORY_STATUSES: MembershipPaymentCycleStatus[] = [
   "declined",
 ];
 
+function lastCoveredCycle(
+  store: Pick<typeof db, "select">,
+  userId: string | typeof user.id,
+) {
+  // A legacy import stores the last payment date on the old membership itself.
+  const imported = store
+    .select({
+      paidOn: sql`max(${legalMembership.importedPaidThroughAt})::date`,
+    })
+    .from(legalMembership)
+    .where(
+      and(
+        eq(legalMembership.userId, userId),
+        eq(legalMembership.status, "cancelled"),
+      ),
+    );
+  return store
+    .select({
+      startDate: sql<
+        string | null
+      >`greatest(max(${membershipPayments.activationDate}), ${imported})::text`.as(
+        "coverage_start_date",
+      ),
+    })
+    .from(membershipPayments)
+    .where(
+      and(
+        eq(membershipPayments.userId, userId),
+        inArray(membershipPayments.status, COVERED_STATUSES),
+      ),
+    )
+    .as("last_covered_cycle");
+}
+
 export async function isMemberCovered(userId: string): Promise<boolean> {
   const today = new Date().toISOString().slice(0, 10);
-  const row = await db.query.membershipPayments.findFirst({
-    where: and(
-      eq(membershipPayments.userId, userId),
-      inArray(membershipPayments.status, COVERED_STATUSES),
-      // activationDate + 1 year > today
-      sql`${membershipPayments.activationDate}::date + interval '1 year' > ${today}::date`,
-    ),
-    columns: { id: true },
-  });
+  const coverage = lastCoveredCycle(db, userId);
+  const [row] = await db
+    .select({ start: coverage.startDate })
+    .from(coverage)
+    .where(
+      sql`${coverage.startDate}::date + interval '1 year' > ${today}::date`,
+    );
   return row !== undefined;
 }
 
@@ -135,6 +168,15 @@ export async function getPaymentById(
   return db.query.membershipPayments.findFirst({
     where: eq(membershipPayments.id, id),
   });
+}
+
+export async function getClosedProposalNotice(id: string) {
+  const payment = await getPaymentById(id);
+  if (payment?.status === "declined")
+    return "Finance already waived the fee for this membership year.";
+  if (payment?.status === "cancelled" && payment.gocardlessPaymentId === null)
+    return "Finance already cancelled this proposal without waiving the fee.";
+  return null;
 }
 
 export async function advancePaymentStatus(
@@ -374,19 +416,13 @@ export async function getMembersNeedingProposal(
   selectedIds?: string[],
 ): Promise<ProposalCandidate[]> {
   const today = new Date().toISOString().slice(0, 10);
+  const coverage = lastCoveredCycle(store, user.id);
   const restoredProfile = sql`EXISTS (SELECT 1 FROM audit_log receipt WHERE receipt.subject_id = ${user.id} AND receipt.event_type IN ('user.workspace_access_restored', 'user.reinvited'))`;
   return store
     .select({
       id: user.id,
       gocardlessMandateId: user.gocardlessMandateId,
-      lastActivationDate: sql<string | null>`(
-        SELECT mp.activation_date
-        FROM membership_payments mp
-        WHERE mp.user_id = ${user.id}
-        AND mp.status IN ('confirmed', 'paid_out', 'declined')
-        ORDER BY mp.activation_date DESC
-        LIMIT 1
-      )`,
+      lastActivationDate: coverage.startDate,
       batchStartDate: batch.startDate,
       // Preserve coverage already paid or waived. Once it expires, the old
       // cohort or an old fee cannot backdate a new tenure's first proposal.
@@ -407,6 +443,7 @@ export async function getMembersNeedingProposal(
     })
     .from(user)
     .leftJoin(batch, eq(batch.number, user.batchNumber))
+    .crossJoinLateral(coverage)
     .where(
       and(
         selectedIds ? inArray(user.id, selectedIds) : undefined,
@@ -414,13 +451,10 @@ export async function getMembersNeedingProposal(
         inArray(user.status, ["member", "supporting_alumni"]),
         eq(user.legalMembershipState, "active_member"),
         isNotNull(user.gocardlessMandateId),
-        // Exclude members who are already covered for this cycle
-        sql`NOT EXISTS (
-          SELECT 1 FROM membership_payments mp
-          WHERE mp.user_id = ${user.id}
-          AND mp.status IN ('confirmed', 'paid_out', 'declined')
-          AND mp.activation_date::date + interval '1 year' > ${today}::date
-        )`,
+        or(
+          isNull(coverage.startDate),
+          sql`${coverage.startDate}::date + interval '1 year' <= ${today}::date`,
+        ),
         // Exclude members who already have an in-flight payment
         sql`NOT EXISTS (
           SELECT 1 FROM membership_payments mp

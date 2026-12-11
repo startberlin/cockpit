@@ -25,6 +25,7 @@ import {
   useQueryState,
 } from "nuqs";
 import * as React from "react";
+import { toast } from "sonner";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -291,7 +292,7 @@ export default function PaymentsPageClient({
           <PaymentStatusBadge
             status={
               row.original.status === "cancelled" &&
-              !row.original.gocardlessPaymentId
+              row.original.gocardlessPaymentId === null
                 ? "proposal_cancelled"
                 : row.original.status
             }
@@ -527,7 +528,8 @@ function ProposedDrawer({
   const [actionError, setActionError] = React.useState<string | null>(null);
 
   const actionCallbacks = {
-    onSuccess: () => {
+    onSuccess: ({ data }: { data?: { notice: string | null } }) => {
+      if (data?.notice) toast.info(data.notice);
       setActionError(null);
       onSuccess();
     },

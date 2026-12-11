@@ -3,7 +3,10 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import db from "@/db";
-import { cancelFormerPaymentProposal } from "@/db/membership-payments";
+import {
+  cancelFormerPaymentProposal,
+  getClosedProposalNotice,
+} from "@/db/membership-payments";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
 import { can } from "@/lib/permissions/server";
@@ -20,11 +23,7 @@ export const cancelProposalAction = actionClient
 
     const userId = await db.transaction(async (tx) => {
       const proposal = await cancelFormerPaymentProposal(tx, id);
-      if (!proposal) {
-        throw new Error(
-          "This proposal is no longer available to cancel. Refresh Payments to see its current status.",
-        );
-      }
+      if (!proposal) return null;
       await writeAuditLog(
         {
           category: "payment",
@@ -43,7 +42,15 @@ export const cancelProposalAction = actionClient
       return proposal.userId;
     });
 
+    if (!userId) {
+      return {
+        notice:
+          (await getClosedProposalNotice(id)) ??
+          "This proposal is no longer available to cancel. Review its current status in Payments.",
+      };
+    }
     revalidatePath("/admin/payments");
     revalidatePath("/payments");
     revalidatePath(`/admin/people/${userId}`);
+    return { notice: null };
   });

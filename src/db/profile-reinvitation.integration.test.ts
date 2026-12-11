@@ -1838,11 +1838,12 @@ it("reinvites the same former profile through the admin action and welcome workf
       assert.equal((await payments.getPaymentById(old.id))?.status, "proposed");
 
       const effectsBefore = [directory.size, messages.length, events.length];
-      const attempts = await Promise.allSettled([
-        cancel(decision),
-        cancel(decision),
-      ]);
-      assert.equal(attempts.filter((a) => a.status === "fulfilled").length, 1);
+      const attempts = await Promise.all([cancel(decision), cancel(decision)]);
+      assert.equal(attempts.filter((a) => a.notice === null).length, 1);
+      const closed =
+        "Finance already cancelled this proposal without waiving the fee.";
+      assert.equal(attempts.filter((a) => a.notice === closed).length, 1);
+      assert.equal((await waive(decision)).notice, closed);
       const audits = await db
         .select()
         .from(auditLog)
@@ -1938,11 +1939,87 @@ it("reinvites the same former profile through the admin action and welcome workf
         true,
       );
       await waive({ id: waivedFee.id, reason: "Fee waived by Finance" });
-      await assert.rejects(
-        cancel({ ...decision, id: waivedFee.id }),
-        /no longer available/,
+      assert.equal(
+        (await cancel({ ...decision, id: waivedFee.id })).notice,
+        "Finance already waived the fee for this membership year.",
       );
       assert.equal(await payments.isMemberCovered(waived.userId), true);
+    },
+  );
+
+  await t.test(
+    "a cancelled proposal preserves fees actually paid before an import",
+    async () => {
+      const payments = load(
+        "./membership-payments",
+      ) as typeof import("./membership-payments");
+      const { cancelProposalAction: cancel } = load(
+        "@/app/(authenticated)/(app)/(default)/payments/cancel-proposal-action",
+      );
+      const admitted = new Date();
+      admitted.setUTCDate(admitted.getUTCDate() - 7);
+      for (const daysToRenewal of [30, -2]) {
+        const input = await former(`imported-payment-${daysToRenewal}`);
+        const renewal = new Date();
+        renewal.setUTCDate(renewal.getUTCDate() + daysToRenewal);
+        const renewalDate = renewal.toISOString().slice(0, 10);
+        const lastPayment = new Date(renewal);
+        lastPayment.setUTCFullYear(lastPayment.getUTCFullYear() - 1);
+        await db.insert(legalMembership).values({
+          id: uid(`old-import-${daysToRenewal}`),
+          userId: input.userId,
+          status: "cancelled",
+          startedAt: lastPayment,
+          importedPaidThroughAt: lastPayment,
+        });
+        const old = await payments.createProposedPayment(
+          input.userId,
+          renewalDate,
+        );
+        assert.equal(
+          (await cancel({ id: old.id, reason: "Old membership ended." }))
+            .notice,
+          null,
+        );
+        assert.deepEqual(await submit(input), { error: null });
+        await db.insert(legalMembership).values({
+          id: uid(`readmission-${daysToRenewal}`),
+          userId: input.userId,
+          status: "active",
+          startedAt: admitted,
+          activatedAt: admitted,
+        });
+        await db
+          .update(user)
+          .set({
+            legalMembershipState: "active_member",
+            gocardlessMandateId: uid(`new-import-mandate-${daysToRenewal}`),
+          })
+          .where(eq(user.id, input.userId));
+        assert.equal(
+          await payments.isMemberCovered(input.userId),
+          daysToRenewal > 0,
+        );
+        const candidates = await payments.getMembersNeedingProposal(db, [
+          input.userId,
+        ]);
+        assert.equal(
+          await payments.batchCreateProposedPayments(candidates),
+          daysToRenewal > 0 ? 0 : 1,
+        );
+        const rows = await db
+          .select()
+          .from(membershipPayments)
+          .where(eq(membershipPayments.userId, input.userId));
+        assert.equal(
+          rows.find((row) => row.status === "proposed")?.activationDate,
+          daysToRenewal > 0 ? undefined : renewalDate,
+        );
+        assert.equal(
+          rows.find((row) => row.id === old.id)?.status,
+          "cancelled",
+        );
+      }
     },
   );
 
@@ -1979,10 +2056,11 @@ it("reinvites the same former profile through the admin action and welcome workf
           (row) => row.id === id,
         );
         assert.equal(visible?.canCancelProposal ?? false, false);
-        await assert.rejects(
-          cancel({ id, reason: "Attempt from a stale drawer" }),
-          /no longer available/,
-        );
+        const stale = await cancel({
+          id,
+          reason: "Attempt from a stale drawer",
+        });
+        assert.match(stale.notice, /no longer available/);
         const stored = await payments.getPaymentById(id);
         assert.equal(stored?.status, paymentStatus);
         assert.equal(stored?.gocardlessPaymentId, providerId);
