@@ -7,16 +7,9 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 
-export type PaymentStatus =
-  | "proposed"
-  | "declined"
-  | "pending"
-  | "submitted"
-  | "confirmed"
-  | "paid_out"
-  | "failed"
-  | "cancelled"
-  | "charged_back";
+import type { MembershipPaymentCycleStatus } from "@/db/schema/membership-payments";
+
+export type PaymentStatus = MembershipPaymentCycleStatus | "proposal_cancelled";
 
 type BadgeVariant = "default" | "secondary" | "destructive" | "outline";
 
@@ -28,6 +21,12 @@ const STATUS_CONFIG: Record<
     label: "Proposed",
     variant: "outline",
     tooltip: "Ready for your review. Charge via Direct Debit once approved.",
+  },
+  proposal_cancelled: {
+    label: "Proposal cancelled",
+    variant: "secondary",
+    tooltip:
+      "Finance closed this proposal before collection. It does not cover the membership year.",
   },
   declined: {
     label: "Declined",

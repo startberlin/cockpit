@@ -25,6 +25,7 @@ import {
   useQueryState,
 } from "nuqs";
 import * as React from "react";
+import { toast } from "sonner";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -61,13 +62,16 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import type { MembershipPaymentCycleWithUser } from "@/db/membership-payments";
+import type {
+  MembershipPaymentCycleWithUser,
+  ProposedPaymentWithUser,
+} from "@/db/membership-payments";
 import type { GcPaymentRecord } from "@/lib/gocardless/payments";
+import { cancelProposalAction } from "./cancel-proposal-action";
 import { chargeAction } from "./charge-action";
 import { declineAction } from "./decline-action";
 import {
   GcPaymentStatusBadge,
-  type PaymentStatus,
   PaymentStatusBadge,
 } from "./payment-status-badge";
 
@@ -146,7 +150,7 @@ function isDefaultStatuses(statuses: string[]): boolean {
 
 interface Props {
   history: { rows: MembershipPaymentCycleWithUser[]; total: number };
-  selectedRow: MembershipPaymentCycleWithUser | null;
+  selectedRow: ProposedPaymentWithUser | null;
   gcHistoryPromise: Promise<GcPaymentRecord[]>;
   pageSize: number;
 }
@@ -284,8 +288,15 @@ export default function PaymentsPageClient({
             </DropdownMenuContent>
           </DropdownMenu>
         ),
-        cell: ({ getValue }) => (
-          <PaymentStatusBadge status={getValue() as PaymentStatus} />
+        cell: ({ row }) => (
+          <PaymentStatusBadge
+            status={
+              row.original.status === "cancelled" &&
+              row.original.gocardlessPaymentId === null
+                ? "proposal_cancelled"
+                : row.original.status
+            }
+          />
         ),
       },
     ],
@@ -508,38 +519,39 @@ function ProposedDrawer({
   onSuccess,
   onClose,
 }: {
-  row: MembershipPaymentCycleWithUser;
+  row: ProposedPaymentWithUser;
   gcHistoryPromise: Promise<GcPaymentRecord[]>;
   onSuccess: () => void;
   onClose: () => void;
 }) {
-  const [declineReason, setDeclineReason] = React.useState("");
+  const [reason, setReason] = React.useState("");
   const [actionError, setActionError] = React.useState<string | null>(null);
 
-  const { execute: charge, isPending: isCharging } = useAction(chargeAction, {
-    onSuccess: () => {
+  const actionCallbacks = {
+    onSuccess: ({ data }: { data?: { notice: string | null } }) => {
+      if (data?.notice) toast.info(data.notice);
       setActionError(null);
       onSuccess();
     },
-    onError: ({ error }) => {
+    onError: ({ error }: { error: { serverError?: string } }) => {
       setActionError(error.serverError ?? "Something went wrong.");
     },
-  });
-
+  };
+  const { execute: charge, isPending: isCharging } = useAction(
+    chargeAction,
+    actionCallbacks,
+  );
   const { execute: decline, isPending: isDeclining } = useAction(
     declineAction,
-    {
-      onSuccess: () => {
-        setActionError(null);
-        onSuccess();
-      },
-      onError: ({ error }) => {
-        setActionError(error.serverError ?? "Something went wrong.");
-      },
-    },
+    actionCallbacks,
+  );
+  const { execute: cancelProposal, isPending: isCancelling } = useAction(
+    cancelProposalAction,
+    actionCallbacks,
   );
 
-  const isAnyPending = isCharging || isDeclining;
+  const isAnyPending = isCharging || isDeclining || isCancelling;
+  const decisionDisabled = isAnyPending || reason.trim().length === 0;
   const mandateInactive = !row.gocardlessMandateId;
   const days = daysSince(row.activationDate);
 
@@ -563,7 +575,7 @@ function ProposedDrawer({
                   variant="outline"
                   className="text-green-700 border-green-200 bg-green-50"
                 >
-                  Active member
+                  Mandate on file
                 </Badge>
               ) : (
                 <Badge variant="destructive">No mandate</Badge>
@@ -621,8 +633,8 @@ function ProposedDrawer({
           <div className="flex gap-3 rounded-lg border border-destructive/25 bg-destructive/5 p-3">
             <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
             <p className="text-sm leading-relaxed">
-              <strong>No active mandate.</strong> This member's Direct Debit
-              mandate has been cancelled. Re-establish it before charging.
+              <strong>No active mandate.</strong> The member can set up Direct
+              Debit in Cockpit after admission.
             </p>
           </div>
         )}
@@ -636,62 +648,91 @@ function ProposedDrawer({
       </div>
 
       <div className="mt-auto border-t pt-4 space-y-3">
+        {row.canCancelProposal && (
+          <p id="proposal-options" className="text-sm text-muted-foreground">
+            Cancel the old proposal to allow billing from readmission. Waiving
+            the fee covers the membership year shown above.
+          </p>
+        )}
         <div className="space-y-1.5">
           <label
-            htmlFor="decline-reason"
+            htmlFor="proposal-reason"
             className="text-xs font-medium text-muted-foreground"
           >
-            Reason for declining
+            {row.canCancelProposal
+              ? "Reason for decision"
+              : "Reason for declining"}
           </label>
           <Textarea
-            id="decline-reason"
-            placeholder="e.g. Member moved to alumni status"
-            value={declineReason}
-            onChange={(e) => setDeclineReason(e.target.value)}
+            id="proposal-reason"
+            aria-describedby={
+              row.canCancelProposal ? "proposal-options" : undefined
+            }
+            placeholder={
+              row.canCancelProposal
+                ? "e.g. Previous membership ended"
+                : "e.g. Member moved to alumni status"
+            }
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
             disabled={isAnyPending}
             className="text-sm resize-none min-h-[64px]"
           />
         </div>
-        <div className="flex gap-2">
-          <Button variant="ghost" onClick={onClose} disabled={isAnyPending}>
-            Cancel
-          </Button>
+        <div className="flex flex-wrap gap-2">
+          {!row.canCancelProposal && (
+            <Button variant="ghost" onClick={onClose} disabled={isAnyPending}>
+              Cancel
+            </Button>
+          )}
           <div className="flex-1" />
           <Button
             variant="outline"
-            onClick={() => decline({ id: row.id, reason: declineReason })}
-            disabled={isAnyPending || declineReason.trim().length === 0}
+            onClick={() => decline({ id: row.id, reason })}
+            disabled={decisionDisabled}
           >
             {isDeclining ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
               <>
                 <XIcon className="h-4 w-4" />
-                Decline
+                {row.canCancelProposal ? "Waive fee" : "Decline"}
               </>
             )}
           </Button>
-          <Button
-            onClick={() => charge({ id: row.id })}
-            disabled={isAnyPending || mandateInactive}
-          >
-            {isCharging ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <>
-                <ZapIcon className="h-4 w-4" />
-                Charge {formatAmount(row.amount)}
-              </>
-            )}
-          </Button>
+          {row.canCancelProposal ? (
+            <Button
+              onClick={() => cancelProposal({ id: row.id, reason })}
+              disabled={decisionDisabled}
+            >
+              {isCancelling && <Loader2 className="h-4 w-4 animate-spin" />}
+              Cancel proposal
+            </Button>
+          ) : (
+            <Button
+              onClick={() => charge({ id: row.id })}
+              disabled={isAnyPending || mandateInactive}
+            >
+              {isCharging ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <>
+                  <ZapIcon className="h-4 w-4" />
+                  Charge {formatAmount(row.amount)}
+                </>
+              )}
+            </Button>
+          )}
         </div>
         {actionError && (
           <p className="text-destructive text-sm">{actionError}</p>
         )}
-        <p className="text-xs text-muted-foreground leading-relaxed">
-          Charging executes a GoCardless Direct Debit. No further proposals
-          appear until 1 year after the activation date.
-        </p>
+        {!row.canCancelProposal && (
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            Charging executes a GoCardless Direct Debit. No further proposals
+            appear until 1 year after the activation date.
+          </p>
+        )}
       </div>
     </>
   );

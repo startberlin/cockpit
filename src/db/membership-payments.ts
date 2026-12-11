@@ -1,9 +1,20 @@
-import { and, count, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { newId } from "@/lib/id";
 import { unaccentSearch } from "@/lib/search";
 import db from ".";
 import { user } from "./schema/auth";
 import { batch } from "./schema/batch";
+import { legalMembership } from "./schema/legal-membership";
 import type {
   MembershipPaymentCycle,
   MembershipPaymentCycleStatus,
@@ -39,17 +50,49 @@ export const ALL_HISTORY_STATUSES: MembershipPaymentCycleStatus[] = [
   "declined",
 ];
 
+function lastCoveredCycle(
+  store: Pick<typeof db, "select">,
+  userId: string | typeof user.id,
+) {
+  // A legacy import stores the last payment date on the old membership itself.
+  const imported = store
+    .select({
+      paidOn: sql`max(${legalMembership.importedPaidThroughAt})::date`,
+    })
+    .from(legalMembership)
+    .where(
+      and(
+        eq(legalMembership.userId, userId),
+        eq(legalMembership.status, "cancelled"),
+      ),
+    );
+  return store
+    .select({
+      startDate: sql<
+        string | null
+      >`greatest(max(${membershipPayments.activationDate}), ${imported})::text`.as(
+        "coverage_start_date",
+      ),
+    })
+    .from(membershipPayments)
+    .where(
+      and(
+        eq(membershipPayments.userId, userId),
+        inArray(membershipPayments.status, COVERED_STATUSES),
+      ),
+    )
+    .as("last_covered_cycle");
+}
+
 export async function isMemberCovered(userId: string): Promise<boolean> {
   const today = new Date().toISOString().slice(0, 10);
-  const row = await db.query.membershipPayments.findFirst({
-    where: and(
-      eq(membershipPayments.userId, userId),
-      inArray(membershipPayments.status, COVERED_STATUSES),
-      // activationDate + 1 year > today
-      sql`${membershipPayments.activationDate}::date + interval '1 year' > ${today}::date`,
-    ),
-    columns: { id: true },
-  });
+  const coverage = lastCoveredCycle(db, userId);
+  const [row] = await db
+    .select({ start: coverage.startDate })
+    .from(coverage)
+    .where(
+      sql`${coverage.startDate}::date + interval '1 year' > ${today}::date`,
+    );
   return row !== undefined;
 }
 
@@ -127,6 +170,15 @@ export async function getPaymentById(
   });
 }
 
+export async function getClosedProposalNotice(id: string) {
+  const payment = await getPaymentById(id);
+  if (payment?.status === "declined")
+    return "Finance already waived the fee for this membership year.";
+  if (payment?.status === "cancelled" && payment.gocardlessPaymentId === null)
+    return "Finance already cancelled this proposal without waiving the fee.";
+  return null;
+}
+
 export async function advancePaymentStatus(
   id: string,
   from: MembershipPaymentCycleStatus | MembershipPaymentCycleStatus[],
@@ -172,12 +224,51 @@ export interface MembershipPaymentCycleWithUser extends MembershipPaymentCycle {
   gocardlessCustomerId: string | null;
 }
 
+export type ProposedPaymentWithUser = MembershipPaymentCycleWithUser & {
+  canCancelProposal: boolean;
+};
+
+// The same predicate controls the Finance drawer and the locked write.
+const cancellableFormerProposal = and(
+  eq(membershipPayments.status, "proposed"),
+  isNull(membershipPayments.gocardlessPaymentId),
+  inArray(user.status, ["alumni", "cancelled"]),
+  ne(user.legalMembershipState, "active_member"),
+);
+
+export async function cancelFormerPaymentProposal(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  id: string,
+) {
+  const [proposal] = await tx
+    .select({
+      userId: user.id,
+      userName: user.name,
+      activationDate: membershipPayments.activationDate,
+      amount: membershipPayments.amount,
+    })
+    .from(user)
+    .innerJoin(membershipPayments, eq(membershipPayments.userId, user.id))
+    .where(and(eq(membershipPayments.id, id), cancellableFormerProposal))
+    .for("update");
+  if (!proposal) return null;
+
+  await tx
+    .update(membershipPayments)
+    .set({ status: "cancelled" })
+    .where(eq(membershipPayments.id, id));
+  return proposal;
+}
+
 export async function getProposedPayments(opts?: {
   requireMandate?: boolean;
-}): Promise<MembershipPaymentCycleWithUser[]> {
+}): Promise<ProposedPaymentWithUser[]> {
   const today = new Date().toISOString().slice(0, 10);
   return db
-    .select(userPaymentColumns)
+    .select({
+      ...userPaymentColumns,
+      canCancelProposal: sql<boolean>`${cancellableFormerProposal}`,
+    })
     .from(membershipPayments)
     .innerJoin(user, eq(user.id, membershipPayments.userId))
     .where(
@@ -325,19 +416,13 @@ export async function getMembersNeedingProposal(
   selectedIds?: string[],
 ): Promise<ProposalCandidate[]> {
   const today = new Date().toISOString().slice(0, 10);
+  const coverage = lastCoveredCycle(store, user.id);
   const restoredProfile = sql`EXISTS (SELECT 1 FROM audit_log receipt WHERE receipt.subject_id = ${user.id} AND receipt.event_type IN ('user.workspace_access_restored', 'user.reinvited'))`;
   return store
     .select({
       id: user.id,
       gocardlessMandateId: user.gocardlessMandateId,
-      lastActivationDate: sql<string | null>`(
-        SELECT mp.activation_date
-        FROM membership_payments mp
-        WHERE mp.user_id = ${user.id}
-        AND mp.status IN ('confirmed', 'paid_out', 'declined')
-        ORDER BY mp.activation_date DESC
-        LIMIT 1
-      )`,
+      lastActivationDate: coverage.startDate,
       batchStartDate: batch.startDate,
       // Preserve coverage already paid or waived. Once it expires, the old
       // cohort or an old fee cannot backdate a new tenure's first proposal.
@@ -358,6 +443,7 @@ export async function getMembersNeedingProposal(
     })
     .from(user)
     .leftJoin(batch, eq(batch.number, user.batchNumber))
+    .crossJoinLateral(coverage)
     .where(
       and(
         selectedIds ? inArray(user.id, selectedIds) : undefined,
@@ -365,13 +451,10 @@ export async function getMembersNeedingProposal(
         inArray(user.status, ["member", "supporting_alumni"]),
         eq(user.legalMembershipState, "active_member"),
         isNotNull(user.gocardlessMandateId),
-        // Exclude members who are already covered for this cycle
-        sql`NOT EXISTS (
-          SELECT 1 FROM membership_payments mp
-          WHERE mp.user_id = ${user.id}
-          AND mp.status IN ('confirmed', 'paid_out', 'declined')
-          AND mp.activation_date::date + interval '1 year' > ${today}::date
-        )`,
+        or(
+          isNull(coverage.startDate),
+          sql`${coverage.startDate}::date + interval '1 year' <= ${today}::date`,
+        ),
         // Exclude members who already have an in-flight payment
         sql`NOT EXISTS (
           SELECT 1 FROM membership_payments mp
@@ -465,32 +548,21 @@ export async function batchCreateProposedPayments(
     if (!eligible.length) return 0;
     const today = new Date().toISOString().slice(0, 10);
     const due = eligible.map((m) => {
-      let activationDate: string;
+      // Readmission starts a fresh cycle even if the new mandate arrives later.
+      let activationDate = m.returnAdmissionDate ?? m.batchStartDate ?? today;
       if (m.lastActivationDate) {
-        const d = new Date(m.lastActivationDate);
-        d.setFullYear(d.getFullYear() + 1);
-        activationDate = d.toISOString().slice(0, 10);
-      } else if (m.batchStartDate) {
-        // First proposal for a member finishing onboarding. Anchor their payment
-        // cycle to the date they joined START Berlin (their batch start date) so
-        // everyone in the same batch shares one payment cycle. The first fee
-        // covers their first year (batch start → +1 year). Onboarding completes
-        // after the batch has already started, so this date is normally in the
-        // past — which is intended: the proposal is immediately due and collected
-        // once the member's mandate is set up, rather than being anchored to the
-        // arbitrary day they legally became a member. Renewals then fall on the
-        // batch anniversary (lastActivationDate + 1 year).
-        activationDate = m.batchStartDate;
-      } else {
-        activationDate = today;
+        const renewal = new Date(m.lastActivationDate);
+        renewal.setUTCFullYear(renewal.getUTCFullYear() + 1);
+        const renewalDate = renewal.toISOString().slice(0, 10);
+        activationDate =
+          m.returnAdmissionDate && m.returnAdmissionDate > renewalDate
+            ? m.returnAdmissionDate
+            : renewalDate;
       }
       return {
         id: newId("membershipPaymentCycle"),
         userId: m.id,
-        activationDate:
-          m.returnAdmissionDate && m.returnAdmissionDate > activationDate
-            ? m.returnAdmissionDate
-            : activationDate,
+        activationDate,
         status: "proposed" as const,
         amount: 4000,
       };

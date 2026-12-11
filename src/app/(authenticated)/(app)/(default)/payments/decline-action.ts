@@ -5,7 +5,11 @@ import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 import { z } from "zod";
 import db from "@/db";
-import { advancePaymentStatus, getPaymentById } from "@/db/membership-payments";
+import {
+  advancePaymentStatus,
+  getClosedProposalNotice,
+  getPaymentById,
+} from "@/db/membership-payments";
 import { user } from "@/db/schema/auth";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
@@ -41,7 +45,12 @@ export const declineAction = actionClient
     );
 
     if (!declined) {
-      return { alreadyProcessed: true };
+      return {
+        alreadyProcessed: true,
+        notice:
+          (await getClosedProposalNotice(row.id)) ??
+          "This proposal has already been processed. Review its status in Payments.",
+      };
     }
 
     revalidatePath("/payments");
@@ -83,5 +92,5 @@ export const declineAction = actionClient
       );
     }
 
-    return { alreadyProcessed: false };
+    return { alreadyProcessed: false, notice: null };
   });
