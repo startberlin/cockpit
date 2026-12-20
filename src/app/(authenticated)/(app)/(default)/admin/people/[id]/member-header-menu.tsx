@@ -4,6 +4,7 @@ import { MailPlus, MoreHorizontal, UserCog } from "lucide-react";
 import { useAction } from "next-safe-action/hooks";
 import { useState } from "react";
 import { toast } from "sonner";
+import { switchCockpitSession } from "@/components/impersonation-client";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -24,13 +25,15 @@ import { type ReinvitationDetails, ReinviteDialog } from "./reinvite-dialog";
 
 interface MemberHeaderMenuProps {
   userId: string;
-  userEmail: string;
+  memberName: string;
+  userEmail: string | null;
   canImpersonate: boolean;
   reinvitation: ReinvitationDetails | null;
 }
 
 export function MemberHeaderMenu({
   userId,
+  memberName,
   userEmail,
   canImpersonate,
   reinvitation,
@@ -38,11 +41,7 @@ export function MemberHeaderMenu({
   const [reinviteOpen, setReinviteOpen] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
 
-  const { execute, isPending } = useAction(impersonateAction, {
-    onSuccess: () => {
-      toast.success(`Now impersonating ${userEmail}`);
-      window.location.href = "/membership";
-    },
+  const { executeAsync, isPending } = useAction(impersonateAction, {
     onError: ({ error }) => {
       toast.error(error.serverError ?? "Failed to impersonate");
     },
@@ -88,14 +87,21 @@ export function MemberHeaderMenu({
         </Dialog>
       )}
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent>
+      <Dialog
+        open={dialogOpen}
+        onOpenChange={isPending ? undefined : setDialogOpen}
+      >
+        <DialogContent showCloseButton={!isPending}>
           <DialogHeader>
-            <DialogTitle>Impersonate {userEmail}?</DialogTitle>
+            <DialogTitle className="pr-6 wrap-anywhere">
+              Impersonate {memberName}?
+            </DialogTitle>
             <DialogDescription>
-              You will be signed in as this member and redirected to the
-              membership page. Your own session will be suspended until you sign
-              out of the impersonated account.
+              {userEmail && (
+                <span className="mb-3 block wrap-anywhere">{userEmail}</span>
+              )}
+              All Cockpit tabs will switch to this account for up to one hour.
+              Changes affect the member. Use the banner to switch back.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -110,9 +116,12 @@ export function MemberHeaderMenu({
             <Button
               type="button"
               disabled={isPending}
-              onClick={() => execute({ userId })}
+              onClick={async () => {
+                const result = await executeAsync({ userId });
+                if (result.data?.started) switchCockpitSession("/membership");
+              }}
             >
-              {isPending ? "Starting…" : "Impersonate"}
+              {isPending ? "Switching" : "Impersonate"}
             </Button>
           </DialogFooter>
         </DialogContent>

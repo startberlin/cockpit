@@ -1,83 +1,95 @@
 "use server";
 
 import { generateId } from "@better-auth/core/utils/id";
-import { eq } from "drizzle-orm";
-import { cookies, headers } from "next/headers";
+import { and, eq, gt, isNull } from "drizzle-orm";
+import { cookies } from "next/headers";
 import { z } from "zod";
 import db from "@/db";
-import { session as sessionTable, user as userTable } from "@/db/schema";
-import { env } from "@/env";
+import { session, user } from "@/db/schema";
+import { getCurrentSession } from "@/db/user";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
 import { auth } from "@/lib/auth";
-import { signCookieValue } from "@/lib/auth-cookies";
+import {
+  IMPERSONATION_DURATION_MS,
+  IMPERSONATION_TOKEN_PREFIX,
+  impersonationCookies,
+} from "@/lib/auth-impersonation";
 import { can } from "@/lib/permissions/server";
-
-const SESSION_COOKIE = "better-auth.session_token";
-const ADMIN_SESSION_COOKIE = "better-auth.admin_session";
-
-const COOKIE_OPTS = {
-  httpOnly: true,
-  sameSite: "lax" as const,
-  path: "/",
-  secure: process.env.NODE_ENV === "production",
-};
+import { SYSTEM_USER_EMAIL } from "@/lib/user-status";
 
 export const impersonateAction = actionClient
   .inputSchema(z.object({ userId: z.string().min(1) }))
-  .action(async ({ parsedInput, ctx }) => {
-    if (!(await can("users.impersonate"))) {
-      throw new Error("You are not authorized to impersonate users.");
+  .action(async ({ parsedInput: { userId }, ctx }) => {
+    const current = await getCurrentSession();
+    if (
+      !current ||
+      current.user.id !== ctx.user.id ||
+      current.session.impersonatedBy ||
+      userId === ctx.user.id ||
+      !(await can("users.impersonate"))
+    ) {
+      throw new Error("You are not authorized to impersonate this user.");
     }
 
-    const [targetUser] = await db
-      .select()
-      .from(userTable)
-      .where(eq(userTable.id, parsedInput.userId))
-      .limit(1);
+    const jar = impersonationCookies(await auth.$context, await cookies());
+    const temporary = await db.transaction(async (tx) => {
+      const [original] = await tx
+        .select({ expiresAt: session.expiresAt })
+        .from(session)
+        .where(
+          and(
+            eq(session.id, current.session.id),
+            eq(session.userId, ctx.user.id),
+            isNull(session.impersonatedBy),
+            gt(session.expiresAt, new Date()),
+          ),
+        )
+        .for("share");
+      if (!original) throw new Error("No active admin session.");
 
-    if (!targetUser) {
-      throw new Error("User not found.");
-    }
+      const target = await tx.query.user.findFirst({
+        where: eq(user.id, userId),
+        columns: { id: true, name: true, email: true },
+      });
+      if (!target || target.email === SYSTEM_USER_EMAIL) {
+        throw new Error("Member not found.");
+      }
 
-    const currentSession = await auth.api.getSession({
-      headers: await headers(),
+      const now = new Date();
+      const temporary = {
+        id: generateId(),
+        token: IMPERSONATION_TOKEN_PREFIX + generateId(32),
+        userId: target.id,
+        impersonatedBy: ctx.user.id,
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: new Date(
+          Math.min(
+            original.expiresAt.getTime(),
+            now.getTime() + IMPERSONATION_DURATION_MS,
+          ),
+        ),
+      };
+      // Drizzle's query error includes the token in the parameters.
+      await tx
+        .insert(session)
+        .values(temporary)
+        .catch(() => {
+          throw new Error("Could not create the temporary session.");
+        });
+      await writeAuditLog(
+        {
+          category: "user",
+          eventType: "user.impersonated",
+          actor: ctx.user,
+          subject: target,
+        },
+        tx,
+      );
+      return temporary;
     });
-    if (!currentSession) throw new Error("No active session.");
 
-    const token = generateId(32);
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-    await db.insert(sessionTable).values({
-      id: generateId(),
-      token,
-      userId: targetUser.id,
-      expiresAt,
-      impersonatedBy: currentSession.user.id,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      ipAddress: null,
-      userAgent: null,
-    });
-
-    const secret = env.BETTER_AUTH_SECRET;
-    const cookieStore = await cookies();
-
-    cookieStore.set(
-      ADMIN_SESSION_COOKIE,
-      await signCookieValue(currentSession.session.token, secret),
-      { ...COOKIE_OPTS, maxAge: 24 * 60 * 60 },
-    );
-
-    cookieStore.set(SESSION_COOKIE, await signCookieValue(token, secret), {
-      ...COOKIE_OPTS,
-      maxAge: 24 * 60 * 60,
-    });
-
-    await writeAuditLog({
-      category: "user",
-      eventType: "user.impersonated",
-      actor: { id: ctx.user.id, name: ctx.user.name },
-      subject: { id: targetUser.id, name: targetUser.name },
-    });
+    await jar.start(current.session.id, temporary);
+    return { started: true };
   });

@@ -6,6 +6,7 @@ import { schema } from "@/db/schema";
 import { betterAuthUserAdditionalFields } from "@/db/schema/auth-fields";
 import { env } from "@/env";
 import { devLogin } from "@/lib/auth-dev-login";
+import { impersonationHooks } from "@/lib/auth-impersonation";
 import { googleIdentityMatches } from "@/lib/google-workspace/identity";
 
 const googleClientId = env.GOOGLE_CLIENT_ID;
@@ -57,6 +58,7 @@ export const auth = betterAuth({
       impersonatedBy: { type: "string", input: false },
     },
   },
+  hooks: impersonationHooks,
   secret: env.BETTER_AUTH_SECRET,
   baseURL: env.BETTER_AUTH_URL,
   onAPIError: {
