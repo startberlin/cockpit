@@ -85,9 +85,9 @@ export async function MembershipPageContent({
             <p className="text-sm">
               Your participation has been paused since{" "}
               {formatParticipationDate(participationPausedAt)}. During your
-              pause, you won't receive Cockpit emails or messages from Google
-              Groups managed by Cockpit. Membership dues continue. You can still
-              use your START account.
+              pause, you're excluded from Google Groups managed by Cockpit.
+              Membership dues continue. You'll still receive direct Cockpit
+              emails, including payment reminders.
             </p>
           </div>
         )}

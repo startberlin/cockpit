@@ -7,7 +7,6 @@ import { user } from "@/db/schema/auth";
 import { membershipTransitionRequest as transition } from "@/db/schema/membership-transition-request";
 import { profileReinvitation as invitation } from "@/db/schema/profile-reinvitation";
 import { writeAuditLog } from "@/lib/audit-log";
-import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
 import { googleIdentityMatches } from "@/lib/google-workspace/identity";
 import type { WelcomeProfile } from "@/lib/google-workspace/welcome";
 
@@ -91,7 +90,7 @@ export async function deliverInvitationMessage(
     send: (
       profile: WelcomeProfile,
       password: string | null,
-    ) => Promise<"accepted" | "disabled" | "skipped">;
+    ) => Promise<"accepted" | "disabled">;
   },
 ) {
   const expected = kind === "signin" ? "ready" : "signin_sent";
@@ -152,10 +151,7 @@ export async function deliverInvitationMessage(
           : undefined;
       // A timeout or lost acknowledgement could follow an accepted email.
       // Keep the claim for review. A later click must not rotate its password.
-      if (
-        !(error instanceof EmailRecipientLookupError) &&
-        (!code || code < 400 || code >= 500 || code === 408)
-      )
+      if (!code || code < 400 || code >= 500 || code === 408)
         throw new NonRetriableError(
           "Email acceptance is uncertain. Check the original delivery before retrying.",
         );
