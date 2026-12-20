@@ -136,6 +136,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
               sendEmail({
                 from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
                 to: recipient.email,
+                userId: recipient.userId,
                 subject: `${subjectPrefix}Action required: acknowledge ${subjectName}'s membership cancellation`,
                 react: MembershipCancellationAcknowledgementNeededEmail({
                   firstName: recipient.firstName,
@@ -360,6 +361,7 @@ export const membershipCancellationWorkflow = inngest.createFunction(
             sendEmail({
               from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
               to: recipient.email,
+              userId: recipient.userId,
               subject: emailSubject,
               react: MembershipTerminationFyiEmail({
                 firstName: recipient.firstName,

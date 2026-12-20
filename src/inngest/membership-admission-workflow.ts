@@ -141,6 +141,7 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
           await sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: u.email,
+            userId: u.id,
             subject: isReminder
               ? `Reminder: vote on ${subjectName}'s membership`
               : `Action required: vote on ${subjectName}'s membership`,
@@ -528,35 +529,40 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     );
 
     // Send the applicant a confirmation email with the application PDF attached.
-    await step.run("send-application-submitted-email", async () => {
-      if (!subject.email) {
-        throw new Error(`Missing email for subject user ${subjectUserId}`);
-      }
+    const submissionDelivery = await step.run(
+      "send-application-submitted-email",
+      async () => {
+        if (!subject.email) {
+          throw new Error(`Missing email for subject user ${subjectUserId}`);
+        }
 
-      const attachments = applicationFileDriveId
-        ? [
-            {
-              filename: `membership-application-${subject.firstName}-${subject.lastName}-${legalMembershipId}.pdf`,
-              content: await downloadArchivedDocument(applicationFileDriveId),
-              contentType: "application/pdf",
-            },
-          ]
-        : undefined;
+        const attachments = applicationFileDriveId
+          ? [
+              {
+                filename: `membership-application-${subject.firstName}-${subject.lastName}-${legalMembershipId}.pdf`,
+                content: await downloadArchivedDocument(applicationFileDriveId),
+                contentType: "application/pdf",
+              },
+            ]
+          : undefined;
 
-      await sendEmail({
-        from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-        to: subject.email,
-        subject: "Your membership application has been received",
-        react: MembershipApplicationSubmittedEmail({
-          firstName: subject.firstName,
-        }),
-        attachments,
-      });
-    });
+        return sendEmail({
+          from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+          to: subject.email,
+          userId: subjectUserId,
+          subject: "Your membership application has been received",
+          react: MembershipApplicationSubmittedEmail({
+            firstName: subject.firstName,
+          }),
+          attachments,
+        });
+      },
+    );
 
     await step.run(
       "capture-analytics-application-submitted-email",
       async () => {
+        if (submissionDelivery === "paused") return;
         track({
           distinctId: subjectUserId,
           event: "workflow_email_sent",
@@ -737,33 +743,40 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
     );
 
     // Step 11: Send admission confirmation to the new member.
-    await step.run("send-admission-confirmed-email", async () => {
-      if (!subject.email) {
-        throw new Error(`Missing email for subject user ${subjectUserId}`);
-      }
+    const admissionDelivery = await step.run(
+      "send-admission-confirmed-email",
+      async () => {
+        if (!subject.email) {
+          throw new Error(`Missing email for subject user ${subjectUserId}`);
+        }
 
-      const attachments = confirmationFileDriveId
-        ? [
-            {
-              filename: `admission-confirmation-${subject.firstName}-${subject.lastName}-${legalMembershipId}.pdf`,
-              content: await downloadArchivedDocument(confirmationFileDriveId),
-              contentType: "application/pdf",
-            },
-          ]
-        : undefined;
+        const attachments = confirmationFileDriveId
+          ? [
+              {
+                filename: `admission-confirmation-${subject.firstName}-${subject.lastName}-${legalMembershipId}.pdf`,
+                content: await downloadArchivedDocument(
+                  confirmationFileDriveId,
+                ),
+                contentType: "application/pdf",
+              },
+            ]
+          : undefined;
 
-      await sendEmail({
-        from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-        to: subject.email,
-        subject: "Your START Berlin membership is active",
-        react: MembershipAdmissionConfirmedEmail({
-          firstName: subject.firstName,
-        }),
-        attachments,
-      });
-    });
+        return sendEmail({
+          from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+          to: subject.email,
+          userId: subjectUserId,
+          subject: "Your START Berlin membership is active",
+          react: MembershipAdmissionConfirmedEmail({
+            firstName: subject.firstName,
+          }),
+          attachments,
+        });
+      },
+    );
 
     await step.run("capture-analytics-admission-confirmed-email", async () => {
+      if (admissionDelivery === "paused") return;
       track({
         distinctId: subjectUserId,
         event: "workflow_email_sent",
@@ -836,6 +849,7 @@ export const membershipAdmissionWorkflow = inngest.createFunction(
           await sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: participant.email,
+            userId: participant.userId,
             subject: `Admission complete: ${boardCompletionData.subjectName} is now a member`,
             react: MembershipAdmissionCompletedBoardEmail({
               firstName: participant.firstName ?? "",

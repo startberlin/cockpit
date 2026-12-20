@@ -273,6 +273,7 @@ export async function addGroupMember(
 export async function removeGroupMember(
   groupEmail: string,
   userEmail: string,
+  timeout = 15_000,
 ): Promise<void> {
   if (env.DISABLE_GOOGLE_WORKSPACE) {
     console.warn(
@@ -285,10 +286,13 @@ export async function removeGroupMember(
   const admin = getGroupClient();
 
   try {
-    await admin.members.delete({
-      groupKey: groupEmail,
-      memberKey: userEmail,
-    });
+    await admin.members.delete(
+      {
+        groupKey: groupEmail,
+        memberKey: userEmail,
+      },
+      { timeout },
+    );
   } catch (error) {
     if (error instanceof Common.GaxiosError && error.response?.status === 404) {
       return;

@@ -3,7 +3,7 @@ import { unaccentSearch } from "@/lib/search";
 import { getPeopleStatus, type PeopleStatus } from "@/lib/user-status";
 import db from ".";
 import { type PublicUser, SYSTEM_USER_EMAIL } from "./people";
-import { peopleStatusCondition } from "./people-status";
+import { peopleStatusCondition, receivesMemberEmail } from "./people-status";
 import { user } from "./schema/auth";
 import { group, usersToGroups } from "./schema/group";
 import { getCurrentUser } from "./user";
@@ -284,6 +284,7 @@ export async function getAllGroupMembersForExport(id: string): Promise<
     .where(
       and(
         eq(usersToGroups.groupId, id),
+        receivesMemberEmail,
         or(isNull(user.email), ne(user.email, SYSTEM_USER_EMAIL)),
       ),
     )

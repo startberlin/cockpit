@@ -1,14 +1,27 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import db from "@/db";
+import { currentManualGroupMembership } from "@/db/current-group-membership";
 import { user } from "@/db/schema/auth";
-import { group, usersToGroups } from "@/db/schema/group";
+import { group } from "@/db/schema/group";
 import {
   addGroupMember,
   removeGroupMember,
 } from "@/lib/google-workspace/directory";
 import { events, inngest } from "@/lib/inngest";
+
+export async function syncManualGroupMember(
+  userId: string,
+  email: string,
+  groupId: string,
+  googleGroupEmail: string,
+) {
+  const member = await currentManualGroupMembership(userId, email, groupId);
+  if (member === null) return;
+  if (member) await addGroupMember(googleGroupEmail, email);
+  else await removeGroupMember(googleGroupEmail, email);
+}
 
 export const syncManualGroupMemberWorkflow = inngest.createFunction(
   {
@@ -17,9 +30,10 @@ export const syncManualGroupMemberWorkflow = inngest.createFunction(
       { event: events.groupMemberAdded },
       { event: events.groupMemberRemoved },
     ],
-    // Serialize all operations for the same user+group pair to preserve time order.
+    // Share the per-user concurrency key with participation and position changes.
     concurrency: {
-      key: "event.data.userId + '-' + event.data.groupId",
+      scope: "account",
+      key: "event.data.userId",
       limit: 1,
     },
   },
@@ -51,24 +65,7 @@ export const syncManualGroupMemberWorkflow = inngest.createFunction(
     const adding = event.name === events.groupMemberAdded.name;
     await step.run(
       adding ? "add-to-google-group" : "remove-from-google-group",
-      async () => {
-        const [current, membership] = await Promise.all([
-          db.query.user.findFirst({
-            where: eq(user.id, userId),
-            columns: { email: true },
-          }),
-          db.query.usersToGroups.findFirst({
-            where: and(
-              eq(usersToGroups.groupId, groupId),
-              eq(usersToGroups.userId, userId),
-            ),
-            columns: { userId: true },
-          }),
-        ]);
-        if (current?.email !== email || Boolean(membership) !== adding) return;
-        if (adding) await addGroupMember(googleGroupEmail, email);
-        else await removeGroupMember(googleGroupEmail, email);
-      },
+      () => syncManualGroupMember(userId, email, groupId, googleGroupEmail),
     );
   },
 );

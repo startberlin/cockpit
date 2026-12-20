@@ -15,7 +15,7 @@ export type SyncGroupMembershipDeps = {
  */
 export async function syncGroupMembership(
   groupEmail: string,
-  shouldBeMember: boolean,
+  currentMembership: () => Promise<boolean | null>,
   userEmail: string,
   deps: SyncGroupMembershipDeps,
 ): Promise<void> {
@@ -35,6 +35,9 @@ export async function syncGroupMembership(
       throw error;
     }
   }
+  // Listing a large group can span pages. Recheck after the last page.
+  const shouldBeMember = await currentMembership();
+  if (shouldBeMember === null) return;
   const normalizedUserEmail = userEmail.toLowerCase();
   const isCurrentMember = currentMembers.some(
     (m) => m.toLowerCase() === normalizedUserEmail,

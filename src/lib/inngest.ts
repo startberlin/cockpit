@@ -28,7 +28,7 @@ export const events = {
     schema: staticSchema<{ id: string }>(),
   }),
   participationChanged: eventType("cockpit/user.participation-changed", {
-    schema: staticSchema<{ auditId: string }>(),
+    schema: staticSchema<{ auditId: string; userId: string }>(),
   }),
   admissionWorkflowStarted: eventType("membership/admission-workflow.started", {
     schema: staticSchema<{
@@ -60,7 +60,7 @@ export const events = {
     schema: staticSchema<{ batchNumber: number }>(),
   }),
   positionsSystemGroupsSync: eventType("cockpit/positions.system-groups-sync", {
-    schema: staticSchema<{ userId: string }>(),
+    schema: staticSchema<{ userId: string; includeManual?: boolean }>(),
   }),
   userSystemGroupsSync: eventType("cockpit/user.system-groups-sync", {
     schema: staticSchema<{

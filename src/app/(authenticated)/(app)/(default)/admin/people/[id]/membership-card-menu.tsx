@@ -38,6 +38,7 @@ import { ParticipationDialog } from "./participation-dialog";
 import { resetPasswordAction } from "./reset-password-action";
 
 interface MembershipCardMenuProps {
+  paused: boolean;
   userId: string;
   canPropose: boolean;
   canRemove: boolean;
@@ -50,6 +51,7 @@ interface MembershipCardMenuProps {
 }
 
 export function MembershipCardMenu({
+  paused,
   userId,
   canPropose,
   canRemove,
@@ -266,8 +268,9 @@ export function MembershipCardMenu({
           <DialogHeader>
             <DialogTitle>Change Personal Email</DialogTitle>
             <DialogDescription>
-              A security notice will be sent to the current address. A
-              confirmation will be sent to the new address.
+              {paused
+                ? "Cockpit will save the new address without emailing the member during their pause."
+                : "A security notice will be sent to the current address. A confirmation will be sent to the new address."}
             </DialogDescription>
           </DialogHeader>
           <Input
