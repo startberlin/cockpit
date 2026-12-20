@@ -111,7 +111,8 @@ export async function MemberHeader({
         <div className="absolute right-0 top-0">
           <MemberHeaderMenu
             userId={userId}
-            userEmail={user.email ?? ""}
+            memberName={`${user.firstName} ${user.lastName}`}
+            userEmail={user.email}
             canImpersonate={canImpersonate}
             reinvitation={reinvitation}
           />
