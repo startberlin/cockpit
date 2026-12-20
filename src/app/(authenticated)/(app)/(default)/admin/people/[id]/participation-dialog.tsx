@@ -78,8 +78,8 @@ export function ParticipationDialog({
           </DialogTitle>
           <DialogDescription>
             {member.pausedAt
-              ? "Cockpit emails will resume. Google Groups will reflect the member's current roles and group assignments."
-              : "Cockpit will stop emailing this member, including payment reminders, and remove them from the Google Groups it manages. Membership dues continue. They can still sign in to Cockpit and use their START account."}
+              ? "Cockpit will add the member back to the Google Groups for their current roles and group assignments."
+              : "Cockpit will remove this member from the Google Groups it manages, including department groups. Membership dues continue. The member will still receive all direct Cockpit emails, including payment reminders."}
           </DialogDescription>
         </DialogHeader>
         {recipients.length > 0 && (

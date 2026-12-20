@@ -6,7 +6,6 @@ import db from ".";
 import { getDepartmentLeads, getPositionAssignments } from "./authority";
 import { getActiveMembershipTransitionRequest } from "./membership-transitions";
 import { SYSTEM_USER_EMAIL, type UserDetails } from "./people";
-import { peopleStatusCondition } from "./people-status";
 import { auditLog, user } from "./schema";
 import type { Department } from "./schema/auth";
 
@@ -18,30 +17,13 @@ type MemberContact = Pick<
   "id" | "firstName" | "lastName" | "email" | "personalEmail" | "department"
 >;
 
-export async function getParticipationRecipients(
-  member: MemberContact,
-  paused: boolean,
-) {
+export async function getParticipationRecipients(member: MemberContact) {
   const leads = member.department
     ? getDepartmentLeads(
         await getPositionAssignments(),
         member.department,
         member.id,
       )
-    : [];
-  const pausedLeads = leads.length
-    ? await db
-        .select({ id: user.id })
-        .from(user)
-        .where(
-          and(
-            inArray(
-              user.id,
-              leads.map((lead) => lead.userId),
-            ),
-            peopleStatusCondition(["paused"]),
-          ),
-        )
     : [];
   const candidates = [
     {
@@ -60,9 +42,7 @@ export async function getParticipationRecipients(
     })),
   ];
   const seen = new Set<string>();
-  return candidates.filter(({ id, role, email }) => {
-    if (role === "member" ? paused : pausedLeads.some((lead) => lead.id === id))
-      return false;
+  return candidates.filter(({ email }) => {
     if (!email) return true;
     const key = email.toLowerCase();
     if (seen.has(key)) return false;
@@ -75,7 +55,7 @@ export async function getParticipationControls(user: UserDetails) {
   if (user.status !== "member" || user.email === SYSTEM_USER_EMAIL) return null;
 
   const [recipients, pendingTransition] = await Promise.all([
-    getParticipationRecipients(user, user.participationPausedAt === null),
+    getParticipationRecipients(user),
     getActiveMembershipTransitionRequest(user.id),
   ]);
   return {

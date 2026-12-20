@@ -2,7 +2,7 @@ import { and, eq, inArray, isNotNull, isNull, not, or, sql } from "drizzle-orm";
 import type { PeopleStatus } from "@/lib/user-status";
 import { user } from "./schema/auth";
 
-export const receivesMemberEmail = not(peopleStatusCondition(["paused"]));
+export const receivesGroupEmail = not(peopleStatusCondition(["paused"]));
 
 export function peopleStatusCondition(statuses: readonly PeopleStatus[]) {
   const otherStatuses = statuses.filter(

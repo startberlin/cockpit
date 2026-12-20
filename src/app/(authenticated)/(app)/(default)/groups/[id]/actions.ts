@@ -16,7 +16,7 @@ import {
 } from "@/db/groups";
 import type { PublicUser } from "@/db/people";
 import { SYSTEM_USER_EMAIL } from "@/db/people";
-import { receivesMemberEmail } from "@/db/people-status";
+import { receivesGroupEmail } from "@/db/people-status";
 import { user } from "@/db/schema/auth";
 import { usersToGroups } from "@/db/schema/group";
 import { getCurrentUser } from "@/db/user";
@@ -117,7 +117,7 @@ export async function exportGroupCsvAction(groupId: string): Promise<string> {
         eventInviteEmail: user.eventInviteEmail,
       })
       .from(user)
-      .where(and(inArray(user.id, memberIds), receivesMemberEmail))
+      .where(and(inArray(user.id, memberIds), receivesGroupEmail))
       .orderBy(user.firstName, user.lastName);
 
     return buildCsv(members);
@@ -599,7 +599,7 @@ export async function exportMultipleGroupsCsvAction(
       eventInviteEmail: user.eventInviteEmail,
     })
     .from(user)
-    .where(and(inArray(user.id, Array.from(memberIdSet)), receivesMemberEmail))
+    .where(and(inArray(user.id, Array.from(memberIdSet)), receivesGroupEmail))
     .orderBy(user.firstName, user.lastName);
 
   return buildCsv(members);

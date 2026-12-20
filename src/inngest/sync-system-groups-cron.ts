@@ -6,7 +6,7 @@ import {
   currentManualGroupMembership,
   currentSystemGroupMembership,
 } from "@/db/current-group-membership";
-import { receivesMemberEmail } from "@/db/people-status";
+import { receivesGroupEmail } from "@/db/people-status";
 import { user } from "@/db/schema/auth";
 import { group, usersToGroups } from "@/db/schema/group";
 import { env } from "@/env";
@@ -204,7 +204,7 @@ export const syncSystemGroupsCron = inngest.createFunction(
             .select({ email: user.email })
             .from(usersToGroups)
             .innerJoin(user, eq(usersToGroups.userId, user.id))
-            .where(and(eq(usersToGroups.groupId, g.id), receivesMemberEmail));
+            .where(and(eq(usersToGroups.groupId, g.id), receivesGroupEmail));
 
           const activeEmails = dbMembers
             .filter((m): m is { email: string } => m.email !== null)
