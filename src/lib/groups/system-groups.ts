@@ -5,16 +5,20 @@ import type {
   OrganizationPosition,
 } from "@/db/schema/authority";
 import { DEPARTMENT_IDS, DEPARTMENT_NAMES } from "@/lib/departments";
-import type { PeopleStatus } from "@/lib/user-status";
+import { isParticipationPaused, type PeopleStatus } from "@/lib/user-status";
 
 // ─── Public types ──────────────────────────────────────────────────────────────
 
-export type SystemGroupUser = {
+type GroupProfile = {
   id: string;
   status: UserStatus | null;
   department: Department | null;
   batchNumber: number | null;
   grants: AccessGrant[];
+};
+
+export type SystemGroupUser = GroupProfile & {
+  participationPausedAt: Date | null;
 };
 
 export type SystemGroupMemberSummary = {
@@ -59,7 +63,7 @@ type SystemGroupDef = {
   slug: string;
   name: string;
   googleEmailPrefix: string;
-  isMember: (user: SystemGroupUser, positions: UserPosition[]) => boolean;
+  isMember: (user: GroupProfile, positions: UserPosition[]) => boolean;
 };
 
 const DOMAIN = "start-berlin.com";
@@ -253,6 +257,7 @@ export function getSystemGroupsForUser(
   positions: UserPosition[],
   batches: { number: number }[],
 ): SystemGroup[] {
+  if (isParticipationPaused(user.status, user.participationPausedAt)) return [];
   return getAllDefs(batches)
     .filter((d) => d.isMember(user, positions))
     .map(defToGroup);
@@ -264,6 +269,17 @@ export function getSystemGroupsForUser(
  * Works without a batch list by parsing batch-N slugs directly.
  */
 export function getMembersOfSystemGroup<U extends SystemGroupUser>(
+  slug: string,
+  users: U[],
+  positions: SystemGroupPositionRow[],
+): U[] {
+  return getSystemGroupRoster(slug, users, positions).filter(
+    (u) => !isParticipationPaused(u.status, u.participationPausedAt),
+  );
+}
+
+/** Phone exports use the organizational roster, independent of email delivery. */
+export function getSystemGroupRoster<U extends GroupProfile>(
   slug: string,
   users: U[],
   positions: SystemGroupPositionRow[],

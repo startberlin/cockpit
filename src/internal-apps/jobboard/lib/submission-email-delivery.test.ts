@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SESv2ServiceException } from "@aws-sdk/client-sesv2";
+import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
 import type {
   JobboardEmailClaim,
   JobboardEmailOutcome,
@@ -81,7 +82,7 @@ test("overlapping empty runs share one retry slot while an overdue row is locked
 });
 
 test("records only aggregates in the workflow and handles disabled or empty queues", async () => {
-  for (const ending of ["accepted", "disabled"] as const) {
+  for (const ending of ["accepted", "disabled", "skipped"] as const) {
     const { queue, outcomes } = fixture();
     const result = await drainSubmissionEmailQueue(queue, async (job) => {
       assert.deepEqual(job, claim);
@@ -97,7 +98,23 @@ test("records only aggregates in the workflow and handles disabled or empty queu
   }
 });
 
-test("only an explicit SES throttle is retried, without immediately sending the next mail", async () => {
+test("retries a failed participation lookup before dispatch without claiming SES uncertainty", async () => {
+  const { queue, retries, outcomes } = fixture();
+  const result = await drainSubmissionEmailQueue(queue, async () => {
+    throw new EmailRecipientLookupError(new Error("Database unavailable"));
+  });
+  assert.deepEqual(retries, [60]);
+  assert.deepEqual(outcomes, []);
+  assert.equal(result.lookupFailed, 1);
+  assert.equal(result.uncertain, 0);
+  assert.equal(result.throttled, 0);
+  assert.equal(
+    await nextSubmissionEmailWakeAt({ nextActionAt: async () => 0 }, result, 0),
+    61_000,
+  );
+});
+
+test("retries an explicit SES throttle without immediately sending the next mail", async () => {
   const { queue, retries, outcomes } = fixture([
     claim,
     { ...claim, token: "second" },

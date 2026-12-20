@@ -6,6 +6,7 @@ import db from ".";
 import { getDepartmentLeads, getPositionAssignments } from "./authority";
 import { getActiveMembershipTransitionRequest } from "./membership-transitions";
 import { SYSTEM_USER_EMAIL, type UserDetails } from "./people";
+import { peopleStatusCondition } from "./people-status";
 import { auditLog, user } from "./schema";
 import type { Department } from "./schema/auth";
 
@@ -17,13 +18,30 @@ type MemberContact = Pick<
   "id" | "firstName" | "lastName" | "email" | "personalEmail" | "department"
 >;
 
-export async function getParticipationRecipients(member: MemberContact) {
+export async function getParticipationRecipients(
+  member: MemberContact,
+  paused: boolean,
+) {
   const leads = member.department
     ? getDepartmentLeads(
         await getPositionAssignments(),
         member.department,
         member.id,
       )
+    : [];
+  const pausedLeads = leads.length
+    ? await db
+        .select({ id: user.id })
+        .from(user)
+        .where(
+          and(
+            inArray(
+              user.id,
+              leads.map((lead) => lead.userId),
+            ),
+            peopleStatusCondition(["paused"]),
+          ),
+        )
     : [];
   const candidates = [
     {
@@ -42,7 +60,9 @@ export async function getParticipationRecipients(member: MemberContact) {
     })),
   ];
   const seen = new Set<string>();
-  return candidates.filter(({ email }) => {
+  return candidates.filter(({ id, role, email }) => {
+    if (role === "member" ? paused : pausedLeads.some((lead) => lead.id === id))
+      return false;
     if (!email) return true;
     const key = email.toLowerCase();
     if (seen.has(key)) return false;
@@ -55,7 +75,7 @@ export async function getParticipationControls(user: UserDetails) {
   if (user.status !== "member" || user.email === SYSTEM_USER_EMAIL) return null;
 
   const [recipients, pendingTransition] = await Promise.all([
-    getParticipationRecipients(user),
+    getParticipationRecipients(user, user.participationPausedAt === null),
     getActiveMembershipTransitionRequest(user.id),
   ]);
   return {
@@ -120,7 +140,7 @@ export async function changeParticipationPause({
       tx,
     );
 
-    return { auditId, paused, member };
+    return { auditId, paused, member, changedAt };
   });
 }
 

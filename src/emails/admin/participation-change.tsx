@@ -45,10 +45,10 @@ export function ParticipationChangeEmail({
           ? `${memberName}'s participation in your department was ${state} on ${effectiveDate}.`
           : `Your participation at START Berlin was ${state} on ${effectiveDate}.`}
       </Text>
-      {!memberName && paused && (
+      {!memberName && !paused && (
         <Text className="mt-0 mb-[16px] text-[15px] text-[#78716C] leading-[1.65]">
-          Your membership dues continue as usual. You can still use your START
-          account, email and Cockpit.
+          You'll receive Cockpit emails again. Your Google Groups will reflect
+          your current roles and group assignments.
         </Text>
       )}
       <EmailCta
@@ -62,7 +62,7 @@ export function ParticipationChangeEmail({
 
 ParticipationChangeEmail.PreviewProps = {
   recipientName: "Alex",
-  paused: true,
+  paused: false,
   effectiveDate: "17 Nov 2026",
   cockpitUrl: "https://cockpit.start-berlin.com/membership",
 } satisfies ParticipationChangeEmailProps;

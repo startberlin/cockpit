@@ -150,6 +150,7 @@ export const changeDepartmentAction = actionClient
         await sendEmail({
           from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
           to: userEmailRecipients,
+          userId: existingUser.id,
           subject: "Your department has been updated",
           react: DepartmentChangedMemberEmail({
             firstName: existingUser.firstName,
@@ -213,6 +214,7 @@ export const changeDepartmentAction = actionClient
         await sendEmail({
           from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
           to: holder.email,
+          userId: holder.userId,
           subject:
             direction === "joined"
               ? `${memberName} has joined your department`

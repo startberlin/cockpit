@@ -62,7 +62,16 @@ export function getPeopleStatus(
   status: UserStatus,
   participationPausedAt: Date | null,
 ): PeopleStatus {
-  return status === "member" && participationPausedAt ? "paused" : status;
+  return isParticipationPaused(status, participationPausedAt)
+    ? "paused"
+    : status;
+}
+
+export function isParticipationPaused(
+  status: UserStatus | null,
+  participationPausedAt: Date | null,
+) {
+  return status === "member" && participationPausedAt != null;
 }
 
 export function getPeopleStatusInfo(status: PeopleStatus) {

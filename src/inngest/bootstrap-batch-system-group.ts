@@ -1,6 +1,7 @@
 import "server-only";
 
 import db from "@/db";
+import { currentSystemGroupMembership } from "@/db/current-group-membership";
 import {
   addGroupMember,
   createGoogleGroup,
@@ -35,6 +36,7 @@ export const bootstrapBatchSystemGroupWorkflow = inngest.createFunction(
         columns: {
           id: true,
           status: true,
+          participationPausedAt: true,
           department: true,
           batchNumber: true,
           email: true,
@@ -44,6 +46,7 @@ export const bootstrapBatchSystemGroupWorkflow = inngest.createFunction(
       const users = userRows.map((u) => ({
         id: u.id,
         status: u.status,
+        participationPausedAt: u.participationPausedAt,
         department: u.department,
         batchNumber: u.batchNumber,
         email: u.email,
@@ -57,9 +60,10 @@ export const bootstrapBatchSystemGroupWorkflow = inngest.createFunction(
     });
 
     for (const member of members) {
-      await step.run(`add-member-${member.id}`, () =>
-        addGroupMember(groupEmail, member.email),
-      );
+      await step.run(`add-member-${member.id}`, async () => {
+        if (await currentSystemGroupMembership(member.id, member.email, slug))
+          await addGroupMember(groupEmail, member.email);
+      });
     }
 
     await step.run("capture-analytics-batch-group-bootstrapped", async () => {

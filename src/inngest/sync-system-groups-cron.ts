@@ -1,7 +1,12 @@
 import "server-only";
 
-import { eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 import db from "@/db";
+import {
+  currentManualGroupMembership,
+  currentSystemGroupMembership,
+} from "@/db/current-group-membership";
+import { receivesMemberEmail } from "@/db/people-status";
 import { user } from "@/db/schema/auth";
 import { group, usersToGroups } from "@/db/schema/group";
 import { env } from "@/env";
@@ -35,6 +40,7 @@ export const syncSystemGroupsCron = inngest.createFunction(
             columns: {
               id: true,
               status: true,
+              participationPausedAt: true,
               department: true,
               batchNumber: true,
               email: true,
@@ -59,6 +65,7 @@ export const syncSystemGroupsCron = inngest.createFunction(
         const users = userRows.map((u) => ({
           id: u.id,
           status: u.status,
+          participationPausedAt: u.participationPausedAt,
           department: u.department,
           batchNumber: u.batchNumber,
           email: u.email,
@@ -135,14 +142,16 @@ export const syncSystemGroupsCron = inngest.createFunction(
       );
 
       for (const email of toAdd) {
-        await step.run(`add-${slug}-${email}`, () =>
-          addGroupMember(groupEmail, email),
-        );
+        await step.run(`add-${slug}-${email}`, async () => {
+          if (await currentSystemGroupMembership(null, email, slug))
+            await addGroupMember(groupEmail, email);
+        });
       }
       for (const email of toRemove) {
-        await step.run(`remove-${slug}-${email}`, () =>
-          removeGroupMember(groupEmail, email),
-        );
+        await step.run(`remove-${slug}-${email}`, async () => {
+          if ((await currentSystemGroupMembership(null, email, slug)) === false)
+            await removeGroupMember(groupEmail, email);
+        });
       }
 
       totalAdded += toAdd.length;
@@ -195,7 +204,7 @@ export const syncSystemGroupsCron = inngest.createFunction(
             .select({ email: user.email })
             .from(usersToGroups)
             .innerJoin(user, eq(usersToGroups.userId, user.id))
-            .where(eq(usersToGroups.groupId, g.id));
+            .where(and(eq(usersToGroups.groupId, g.id), receivesMemberEmail));
 
           const activeEmails = dbMembers
             .filter((m): m is { email: string } => m.email !== null)
@@ -212,14 +221,16 @@ export const syncSystemGroupsCron = inngest.createFunction(
       );
 
       for (const email of toAdd) {
-        await step.run(`add-manual-${g.id}-${email}`, () =>
-          addGroupMember(groupEmail, email),
-        );
+        await step.run(`add-manual-${g.id}-${email}`, async () => {
+          if (await currentManualGroupMembership(null, email, g.id))
+            await addGroupMember(groupEmail, email);
+        });
       }
       for (const email of toRemove) {
-        await step.run(`remove-manual-${g.id}-${email}`, () =>
-          removeGroupMember(groupEmail, email),
-        );
+        await step.run(`remove-manual-${g.id}-${email}`, async () => {
+          if ((await currentManualGroupMembership(null, email, g.id)) === false)
+            await removeGroupMember(groupEmail, email);
+        });
       }
 
       manualAdded += toAdd.length;

@@ -43,6 +43,7 @@ describe("sync-user-system-groups: group diff computation", () => {
     const userId = "usr_1";
     const base = {
       id: userId,
+      participationPausedAt: null,
       department: null,
       batchNumber: 7,
       grants: [],
@@ -63,6 +64,7 @@ describe("sync-user-system-groups: group diff computation", () => {
     const userId = "usr_1";
     const base = {
       id: userId,
+      participationPausedAt: null,
       department: null,
       batchNumber: 3,
       grants: [],
@@ -83,6 +85,7 @@ describe("sync-user-system-groups: group diff computation", () => {
     const userId = "usr_1";
     const base = {
       id: userId,
+      participationPausedAt: null,
       department: null,
       batchNumber: null,
       grants: [],
@@ -102,6 +105,7 @@ describe("sync-user-system-groups: group diff computation", () => {
     const u: SystemGroupUser = {
       id: "usr_1",
       status: "member",
+      participationPausedAt: null,
       department: null,
       batchNumber: null,
       grants: [],
@@ -119,6 +123,7 @@ describe("sync-position-system-groups: expected group computation", () => {
     const user: SystemGroupUser = {
       id: "usr_1",
       status: "member",
+      participationPausedAt: null,
       department: null,
       batchNumber: null,
       grants: [],
@@ -137,6 +142,7 @@ describe("sync-position-system-groups: expected group computation", () => {
     const user: SystemGroupUser = {
       id: "usr_1",
       status: "member",
+      participationPausedAt: null,
       department: "events",
       batchNumber: null,
       grants: [],
@@ -156,6 +162,7 @@ describe("sync-position-system-groups: expected group computation", () => {
     const user: SystemGroupUser = {
       id: "usr_1",
       status: "cancelled",
+      participationPausedAt: null,
       department: "operations",
       batchNumber: 7,
       grants: [],
@@ -174,6 +181,7 @@ describe("bootstrap-batch-system-group: member selection", () => {
     {
       id: "u1",
       status: "member",
+      participationPausedAt: null,
       department: null,
       batchNumber: 7,
       grants: [],
@@ -182,6 +190,7 @@ describe("bootstrap-batch-system-group: member selection", () => {
     {
       id: "u2",
       status: "cancelled",
+      participationPausedAt: null,
       department: null,
       batchNumber: 7,
       grants: [],
@@ -190,6 +199,7 @@ describe("bootstrap-batch-system-group: member selection", () => {
     {
       id: "u3",
       status: "member",
+      participationPausedAt: null,
       department: null,
       batchNumber: 3,
       grants: [],
@@ -198,6 +208,7 @@ describe("bootstrap-batch-system-group: member selection", () => {
     {
       id: "u4",
       status: "member",
+      participationPausedAt: null,
       department: null,
       batchNumber: 7,
       grants: [],
@@ -235,6 +246,7 @@ describe("bootstrap-batch-system-group: member selection", () => {
 describe("cockpit-feedback: membership computed from grants", () => {
   const baseUser = {
     status: "member" as const,
+    participationPausedAt: null,
     department: null,
     batchNumber: null,
   };

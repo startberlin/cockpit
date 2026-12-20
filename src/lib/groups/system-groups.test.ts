@@ -9,6 +9,7 @@ import {
   getAllSystemGroupSlugs,
   getMembersOfSystemGroup,
   getSystemGroupBySlug,
+  getSystemGroupRoster,
   getSystemGroupsForUser,
   isSystemGroupSlug,
   systemGroupMemberSummary,
@@ -32,6 +33,7 @@ function user(overrides: Partial<SystemGroupUser> = {}): SystemGroupUser {
   return {
     id: "usr_1",
     status: "member",
+    participationPausedAt: null,
     department: null,
     batchNumber: null,
     grants: [],
@@ -59,6 +61,39 @@ function slugs(groups: { slug: string }[]): string[] {
 }
 
 describe("getSystemGroupsForUser", () => {
+  it("removes every mailing list during a pause without changing the phone roster", () => {
+    const member = user({
+      batchNumber: 7,
+      department: "events",
+      grants: ["admin"],
+    });
+    const paused = { ...member, participationPausedAt: new Date() };
+    const positions = [
+      positionRow(member.id, "president"),
+      positionRow(member.id, "department_head", "events"),
+    ];
+    const groups = getSystemGroupsForUser(member, positions, BATCHES);
+    assert.deepEqual(slugs(groups), [
+      "batch-7",
+      "board",
+      "cockpit-feedback",
+      "events",
+      "events-members",
+      "legal-board",
+      "members",
+    ]);
+    assert.deepEqual(getSystemGroupsForUser(paused, positions, BATCHES), []);
+    for (const { slug } of groups) {
+      assert.deepEqual(getMembersOfSystemGroup(slug, [paused], positions), []);
+      assert.deepEqual(getSystemGroupRoster(slug, [paused], positions), [
+        paused,
+      ]);
+      assert.deepEqual(getMembersOfSystemGroup(slug, [member], positions), [
+        member,
+      ]);
+    }
+  });
+
   it("member with batch and department gets correct groups", () => {
     const u = user({
       status: "member",

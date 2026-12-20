@@ -41,12 +41,12 @@ export const membershipAnniversaryWorkflow = inngest.createFunction(
       return { outcome: "skipped", reason: "ineligible" };
     }
 
-    await step.run("send-anniversary-email", async () => {
+    const delivery = await step.run("send-anniversary-email", async () => {
       const from =
         "START Berlin <no-reply@notification.cockpit.start-berlin.com>";
 
       if (milestoneMonths === 6) {
-        await sendEmail({
+        return sendEmail({
           from,
           to: email,
           subject: "6 months at START Berlin",
@@ -56,13 +56,12 @@ export const membershipAnniversaryWorkflow = inngest.createFunction(
           userId,
           emailType: "membership_anniversary_6_months",
         });
-        return;
       }
 
       const years = milestoneMonths / 12;
 
       if (years === 1) {
-        await sendEmail({
+        return sendEmail({
           from,
           to: email,
           subject: "1 year at START Berlin",
@@ -72,10 +71,9 @@ export const membershipAnniversaryWorkflow = inngest.createFunction(
           userId,
           emailType: "membership_anniversary_1_year",
         });
-        return;
       }
 
-      await sendEmail({
+      return sendEmail({
         from,
         to: email,
         subject: `${years} years at START Berlin`,
@@ -88,6 +86,7 @@ export const membershipAnniversaryWorkflow = inngest.createFunction(
       });
     });
 
+    if (delivery === "paused") return { outcome: "skipped", reason: "paused" };
     return { outcome: "sent", milestoneMonths };
   },
 );
