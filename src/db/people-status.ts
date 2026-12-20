@@ -1,8 +1,9 @@
-import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, not, or, sql } from "drizzle-orm";
 import type { PeopleStatus } from "@/lib/user-status";
 import { user } from "./schema/auth";
 
-/** Only directory and chart filters interpret the stored participation pause. */
+export const receivesMemberEmail = not(peopleStatusCondition(["paused"]));
+
 export function peopleStatusCondition(statuses: readonly PeopleStatus[]) {
   const otherStatuses = statuses.filter(
     (status) => status !== "member" && status !== "paused",

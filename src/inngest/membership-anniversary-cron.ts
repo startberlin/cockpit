@@ -11,6 +11,7 @@ import {
 } from "date-fns";
 import { and, inArray, isNotNull } from "drizzle-orm";
 import db from "@/db";
+import { receivesMemberEmail } from "@/db/people-status";
 import { user } from "@/db/schema/auth";
 import { events, inngest } from "@/lib/inngest";
 
@@ -32,6 +33,7 @@ export const membershipAnniversaryCron = inngest.createFunction(
         .where(
           and(
             isNotNull(user.memberSinceDate),
+            receivesMemberEmail,
             inArray(user.status, ["member", "supporting_alumni"]),
             inArray(user.legalMembershipState, ["active_member"]),
           ),

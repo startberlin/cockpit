@@ -84,8 +84,10 @@ export async function MembershipPageContent({
             <PeopleStatusBadge status="paused" />
             <p className="text-sm">
               Your participation has been paused since{" "}
-              {formatParticipationDate(participationPausedAt)}. Your membership
-              dues and access to START services continue as usual.
+              {formatParticipationDate(participationPausedAt)}. During your
+              pause, you won't receive Cockpit emails or messages from Google
+              Groups managed by Cockpit. Membership dues continue. You can still
+              use your START account.
             </p>
           </div>
         )}

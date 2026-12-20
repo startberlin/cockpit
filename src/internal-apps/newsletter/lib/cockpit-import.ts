@@ -68,6 +68,7 @@ async function resolveCandidates(groupSlug: string): Promise<{
       columns: {
         id: true,
         status: true,
+        participationPausedAt: true,
         department: true,
         batchNumber: true,
         firstName: true,
@@ -85,6 +86,7 @@ async function resolveCandidates(groupSlug: string): Promise<{
   const minimal = userRows.map((u) => ({
     id: u.id,
     status: u.status,
+    participationPausedAt: u.participationPausedAt,
     department: u.department,
     batchNumber: u.batchNumber,
     grants: u.accessGrants.map((g) => g.grant),

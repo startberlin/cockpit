@@ -21,7 +21,12 @@ export default async function GroupsPage() {
     await Promise.all([
       db.query.user.findFirst({
         where: (u, { eq }) => eq(u.id, currentUser.id),
-        columns: { status: true, department: true, batchNumber: true },
+        columns: {
+          status: true,
+          participationPausedAt: true,
+          department: true,
+          batchNumber: true,
+        },
         with: { accessGrants: { columns: { grant: true } } },
       }),
       db.query.userOrganizationPosition.findMany({
@@ -38,6 +43,7 @@ export default async function GroupsPage() {
           {
             id: currentUser.id,
             status: userRecord.status,
+            participationPausedAt: userRecord.participationPausedAt,
             department: userRecord.department,
             batchNumber: userRecord.batchNumber,
             grants: userRecord.accessGrants.map((g) => g.grant),

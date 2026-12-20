@@ -56,11 +56,35 @@ function make404Deps() {
 }
 
 describe("syncGroupMembership", () => {
+  it("uses the current pause after listing and leaves a changed address owner alone", async () => {
+    const { deps, calls } = makeDeps([]);
+    let active = true;
+    deps.listGroupMemberEmails = async () => {
+      active = false;
+      return [];
+    };
+    await syncGroupMembership(
+      "members@example.invalid",
+      async () => active,
+      "member@example.invalid",
+      deps,
+    );
+    assert.deepEqual(calls.added, []);
+    deps.listGroupMemberEmails = async () => ["member@example.invalid"];
+    await syncGroupMembership(
+      "members@example.invalid",
+      async () => null,
+      "member@example.invalid",
+      deps,
+    );
+    assert.deepEqual(calls.removed, []);
+  });
+
   it("adds user when shouldBeMember and not currently in group", async () => {
     const { deps, calls } = makeDeps([]);
     await syncGroupMembership(
       "members@start-berlin.com",
-      true,
+      async () => true,
       "user@example.com",
       deps,
     );
@@ -72,7 +96,7 @@ describe("syncGroupMembership", () => {
     const { deps, calls } = makeDeps(["user@example.com"]);
     await syncGroupMembership(
       "members@start-berlin.com",
-      false,
+      async () => false,
       "user@example.com",
       deps,
     );
@@ -84,7 +108,7 @@ describe("syncGroupMembership", () => {
     const { deps, calls } = makeDeps(["user@example.com"]);
     await syncGroupMembership(
       "members@start-berlin.com",
-      true,
+      async () => true,
       "user@example.com",
       deps,
     );
@@ -96,7 +120,7 @@ describe("syncGroupMembership", () => {
     const { deps, calls } = makeDeps([]);
     await syncGroupMembership(
       "members@start-berlin.com",
-      false,
+      async () => false,
       "user@example.com",
       deps,
     );
@@ -109,7 +133,7 @@ describe("syncGroupMembership", () => {
     const { deps, calls } = makeDeps(["user@example.com"]);
     await syncGroupMembership(
       "members@start-berlin.com",
-      true,
+      async () => true,
       "user@example.com",
       deps,
     );
@@ -120,7 +144,7 @@ describe("syncGroupMembership", () => {
     const { deps, calls } = make404Deps();
     await syncGroupMembership(
       "batch-7@start-berlin.com",
-      true,
+      async () => true,
       "user@example.com",
       deps,
     );
@@ -132,7 +156,7 @@ describe("syncGroupMembership", () => {
     const { deps, calls } = make404Deps();
     await syncGroupMembership(
       "batch-7@start-berlin.com",
-      false,
+      async () => false,
       "user@example.com",
       deps,
     );
@@ -157,7 +181,7 @@ describe("syncGroupMembership", () => {
       () =>
         syncGroupMembership(
           "members@start-berlin.com",
-          true,
+          async () => true,
           "user@example.com",
           deps,
         ),

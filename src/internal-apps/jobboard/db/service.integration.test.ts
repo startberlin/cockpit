@@ -407,6 +407,20 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
     assert.equal(await queue.finish(deliverable, "accepted"), false);
     assert.equal((await state(closed)).readAt, null);
 
+    const paused = await createDue();
+    await db
+      .update(user)
+      .set({ participationPausedAt: time })
+      .where(eq(user.id, userId));
+    assert.equal(await queue.claimNext(), "skipped");
+    assert.equal((await state(paused)).emailStatus, "skipped");
+    assert.equal((await state(paused)).emailAttempts, 0);
+    await db
+      .update(user)
+      .set({ participationPausedAt: null })
+      .where(eq(user.id, userId));
+    assert.equal(await queue.claimNext(), null);
+
     const unverified = await createDue();
     await db
       .update(user)

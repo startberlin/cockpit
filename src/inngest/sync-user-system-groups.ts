@@ -31,7 +31,7 @@ export const syncUserSystemGroupsWorkflow = inngest.createFunction(
         db.query.batch.findMany({ columns: { number: true } }),
         db.query.user.findFirst({
           where: (u, { eq }) => eq(u.id, userId),
-          columns: { email: true },
+          columns: { email: true, participationPausedAt: true },
           with: { accessGrants: { columns: { grant: true } } },
         }),
       ]);
@@ -40,12 +40,17 @@ export const syncUserSystemGroupsWorkflow = inngest.createFunction(
       const grants = userRecord?.accessGrants.map((g) => g.grant) ?? [];
 
       const beforeGroups = getSystemGroupsForUser(
-        { id: userId, ...before, grants },
+        { id: userId, ...before, grants, participationPausedAt: null },
         positions,
         batches,
       );
       const afterGroups = getSystemGroupsForUser(
-        { id: userId, ...after, grants },
+        {
+          id: userId,
+          ...after,
+          grants,
+          participationPausedAt: userRecord?.participationPausedAt ?? null,
+        },
         positions,
         batches,
       );

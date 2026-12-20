@@ -37,6 +37,7 @@ export default async function AdminGroupsPage({ searchParams }: PageProps) {
       columns: {
         id: true,
         status: true,
+        participationPausedAt: true,
         department: true,
         batchNumber: true,
       },
@@ -64,6 +65,7 @@ export default async function AdminGroupsPage({ searchParams }: PageProps) {
   const users = userRows.map((u) => ({
     id: u.id,
     status: u.status,
+    participationPausedAt: u.participationPausedAt,
     department: u.department,
     batchNumber: u.batchNumber,
     grants: u.accessGrants.map((g) => g.grant),

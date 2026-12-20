@@ -38,11 +38,17 @@ export function ParticipationDialog({
       const message = data.paused
         ? "Participation paused"
         : "Participation resumed";
-      if (data.notificationQueued) toast.success(message);
-      else
+      if (!data.notificationQueued)
         toast.warning(message, {
-          description: "The notification could not be queued.",
+          description:
+            "Google group sync and notifications could not be queued. Check the groups before sending email.",
         });
+      else if (data.groupSyncPending)
+        toast.warning(message, {
+          description:
+            "Google group removal is still pending. Check the groups before sending email.",
+        });
+      else toast.success(message);
       onSaved?.();
     },
     onError: ({ error }) => {
@@ -72,8 +78,8 @@ export function ParticipationDialog({
           </DialogTitle>
           <DialogDescription>
             {member.pausedAt
-              ? "The org chart and people directory will show that the member has resumed participation."
-              : "The org chart and people directory will reflect the pause. Membership dues and access to START email and Cockpit continue as usual."}
+              ? "Cockpit emails will resume. Google Groups will reflect the member's current roles and group assignments."
+              : "Cockpit will stop emailing this member, including payment reminders, and remove them from the Google Groups it manages. Membership dues continue. They can still sign in to Cockpit and use their START account."}
           </DialogDescription>
         </DialogHeader>
         {recipients.length > 0 && (
