@@ -226,25 +226,19 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
         if (requestData.startEmail) {
           const startEmail = requestData.startEmail;
-          const delivery = await step.run(
-            "send-expiry-notification",
-            async () => {
-              return sendEmail({
-                from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-                to: startEmail,
-                userId,
-                subject:
-                  "Your transition request was not approved at this time",
-                react: MembershipTransitionRejectedEmail({
-                  firstName: requestData.firstName,
-                  transitionType: type,
-                }),
-              });
-            },
-          );
+          await step.run("send-expiry-notification", async () => {
+            await sendEmail({
+              from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+              to: startEmail,
+              subject: "Your transition request was not approved at this time",
+              react: MembershipTransitionRejectedEmail({
+                firstName: requestData.firstName,
+                transitionType: type,
+              }),
+            });
+          });
 
           await step.run("capture-analytics-expiry-email", async () => {
-            if (delivery === "paused") return;
             track({
               distinctId: userId,
               event: "workflow_email_sent",
@@ -284,25 +278,19 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
         if (requestData.startEmail) {
           const startEmail = requestData.startEmail;
-          const delivery = await step.run(
-            "send-rejection-notification",
-            async () => {
-              return sendEmail({
-                from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-                to: startEmail,
-                userId,
-                subject:
-                  "Your transition request was not approved at this time",
-                react: MembershipTransitionRejectedEmail({
-                  firstName: requestData.firstName,
-                  transitionType: type,
-                }),
-              });
-            },
-          );
+          await step.run("send-rejection-notification", async () => {
+            await sendEmail({
+              from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+              to: startEmail,
+              subject: "Your transition request was not approved at this time",
+              react: MembershipTransitionRejectedEmail({
+                firstName: requestData.firstName,
+                transitionType: type,
+              }),
+            });
+          });
 
           await step.run("capture-analytics-rejection-email", async () => {
-            if (delivery === "paused") return;
             track({
               distinctId: userId,
               event: "workflow_email_sent",

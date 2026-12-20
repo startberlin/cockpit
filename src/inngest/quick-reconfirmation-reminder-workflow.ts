@@ -65,10 +65,9 @@ export const quickReconfirmationReminderWorkflow = inngest.createFunction(
       });
       if (!lm) return;
 
-      const delivery = await sendEmail({
+      await sendEmail({
         from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
         to: u.email,
-        userId,
         subject: "Confirm your membership",
         react: ReconfirmationAbandonmentReminderEmail({
           firstName: u.firstName ?? "",
@@ -76,7 +75,6 @@ export const quickReconfirmationReminderWorkflow = inngest.createFunction(
         }),
       });
 
-      if (delivery === "paused") return;
       track({
         distinctId: userId,
         event: "workflow_email_sent",

@@ -15,7 +15,6 @@ import {
 } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { z } from "zod";
-import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
 import type { ReinviteProfileInput } from "@/lib/profile-reinvitation";
 import { schema } from "./schema";
 
@@ -66,7 +65,7 @@ it("reinvites the same former profile through the admin action and welcome workf
   const workspaceMutations: string[] = [];
   let queueFails = false;
   let insertResponseLost = false;
-  let emailFailure: "lookup" | "throttle" | "uncertain" | null = null;
+  let emailFailure: "throttle" | "uncertain" | null = null;
   let actorId = uid("admin");
   const actor = () => db.query.user.findFirst({ where: eq(user.id, actorId) });
   const defaults = {
@@ -178,10 +177,6 @@ it("reinvites the same former profile through the admin action and welcome workf
         messages.push({ to: mail.to, subject: mail.subject });
       },
       sendEmailOnce: async (mail: { to: string; subject: string }) => {
-        if (emailFailure === "lookup")
-          throw new EmailRecipientLookupError(
-            new Error("Database unavailable"),
-          );
         if (emailFailure === "throttle")
           throw new SESv2ServiceException({
             name: "TooManyRequestsException",
@@ -501,12 +496,10 @@ it("reinvites the same former profile through the admin action and welcome workf
       );
       assert.equal((await profile(userId))?.email, input.companyEmail);
 
-      for (const reason of ["lookup", "throttle"] as const) {
-        emailFailure = reason;
-        await assert.rejects(runWorkflow(events[0]), /can be retried/);
-        assert.equal((await request(userId))?.stage, "ready");
-        assert.equal(messages.length, 0);
-      }
+      emailFailure = "throttle";
+      await assert.rejects(runWorkflow(events[0]), /can be retried/);
+      assert.equal((await request(userId))?.stage, "ready");
+      assert.equal(messages.length, 0);
       emailFailure = null;
       await Promise.all(events.map(runWorkflow));
       await runWorkflow(events[0]);
@@ -515,7 +508,7 @@ it("reinvites the same former profile through the admin action and welcome workf
         [input.personalEmail, input.companyEmail],
       );
       assert.equal(new Set(rotations).size, 1);
-      assert.equal(rotations.length, 3); // Neither failed attempt delivered a password.
+      assert.equal(rotations.length, 2); // First password was never mailed (explicit 429).
       assert.equal(await request(userId), undefined);
       assert.ok(
         groupEvents.every((e) =>

@@ -48,10 +48,9 @@ export const mandateSetupReminderWorkflow = inngest.createFunction(
           columns: { email: true, firstName: true, gocardlessMandateId: true },
         });
         if (!u?.email || u.gocardlessMandateId) return;
-        const delivery = await sendEmail({
+        await sendEmail({
           from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
           to: u.email,
-          userId,
           subject:
             index === 0
               ? "Set up your direct debit for START Berlin membership"
@@ -63,7 +62,6 @@ export const mandateSetupReminderWorkflow = inngest.createFunction(
           }),
         });
 
-        if (delivery === "paused") return;
         track({
           distinctId: userId,
           event: "workflow_email_sent",

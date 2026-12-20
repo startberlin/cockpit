@@ -8,8 +8,6 @@ import { render } from "react-email";
 import db from "@/db";
 import { env } from "@/env";
 import { writeAuditLog } from "@/lib/audit-log";
-import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
-import { isParticipationPaused } from "@/lib/user-status";
 
 const sesConfig = {
   region: env.AWS_REGION,
@@ -38,8 +36,7 @@ type SendEmailOptions = {
   react: ReactElement;
   attachments?: Attachment[];
   /**
-   * ID of the intended recipient, including when contacting a former address.
-   * Checked for a participation pause and forwarded to SES as a message tag
+   * PostHog distinct id of the recipient. Forwarded to SES as a message tag
    * so engagement events (open / click) can be attributed to a known user.
    */
   userId?: string;
@@ -88,13 +85,14 @@ function addressKey(address: string) {
   return address.trim().toLowerCase();
 }
 
-async function resolveRecipients(recipients: string[], userId?: string) {
+export async function resolveUserIdsByEmail(
+  recipients: string[],
+): Promise<Map<string, { id: string; name: string }>> {
   const requested = new Set(recipients.map(addressKey));
   const lowered = [...requested];
   const users = await db.query.user.findMany({
-    where: (u, { or, eq, inArray, sql }) =>
+    where: (u, { or, inArray, sql }) =>
       or(
-        userId ? eq(u.id, userId) : undefined,
         inArray(sql<string>`lower(trim(${u.email}))`, lowered),
         inArray(sql<string>`lower(trim(${u.personalEmail}))`, lowered),
         inArray(sql<string>`lower(trim(${u.eventInviteEmail}))`, lowered),
@@ -102,8 +100,6 @@ async function resolveRecipients(recipients: string[], userId?: string) {
     columns: {
       id: true,
       name: true,
-      status: true,
-      participationPausedAt: true,
       email: true,
       personalEmail: true,
       eventInviteEmail: true,
@@ -119,12 +115,9 @@ async function resolveRecipients(recipients: string[], userId?: string) {
   const INVITE = 2;
   const entries = new Map<
     string,
-    { id: string; name: string; priority: number; paused: boolean }
+    { id: string; name: string; priority: number }
   >();
-  let intendedUserPaused = false;
   for (const u of users) {
-    const paused = isParticipationPaused(u.status, u.participationPausedAt);
-    if (paused && u.id === userId) intendedUserPaused = true;
     const fields = [
       [u.email, PRIMARY],
       [u.personalEmail, PERSONAL],
@@ -135,12 +128,8 @@ async function resolveRecipients(recipients: string[], userId?: string) {
       const key = addressKey(addr);
       if (!requested.has(key)) continue;
       const existing = entries.get(key);
-      if (
-        !existing ||
-        priority < existing.priority ||
-        (priority === existing.priority && paused)
-      ) {
-        entries.set(key, { id: u.id, name: u.name, priority, paused });
+      if (!existing || priority < existing.priority) {
+        entries.set(key, { id: u.id, name: u.name, priority });
       }
     }
   }
@@ -149,20 +138,11 @@ async function resolveRecipients(recipients: string[], userId?: string) {
   for (const [key, { id, name }] of entries) {
     byEmail.set(key, { id, name });
   }
-  const allowed = intendedUserPaused
-    ? []
-    : recipients.filter((address) => !entries.get(addressKey(address))?.paused);
-  return { byEmail, allowed };
+  return byEmail;
 }
 
-export async function resolveUserIdsByEmail(recipients: string[]) {
-  return (await resolveRecipients(recipients)).byEmail;
-}
-
-/** Existing callers expect no return value on a normal delivery. */
-export async function sendEmail(options: SendEmailOptions) {
-  if ((await deliverEmail(options, false)) === "skipped")
-    return "paused" as const;
+export async function sendEmail(options: SendEmailOptions): Promise<void> {
+  await deliverEmail(options, false);
 }
 
 /** For outboxes that record an ambiguous provider response and control retries themselves. */
@@ -173,32 +153,25 @@ export function sendEmailOnce(options: SendEmailOptions) {
 async function deliverEmail(
   options: SendEmailOptions,
   singleAttempt: boolean,
-): Promise<"accepted" | "disabled" | "skipped"> {
-  const requested = Array.isArray(options.to) ? options.to : [options.to];
+): Promise<"accepted" | "disabled"> {
+  // Participation pauses only affect group distribution. Direct notifications
+  // keep their recipients, including payment reminders and account messages.
+  const recipients = Array.isArray(options.to) ? options.to : [options.to];
 
   if (env.DISABLE_EMAIL) {
     console.warn(
-      `[email disabled] would have sent "${options.subject}" from ${options.from} to ${requested.join(", ")}`,
+      `[email disabled] would have sent "${options.subject}" from ${options.from} to ${recipients.join(", ")}`,
     );
     return "disabled";
   }
 
-  const [html, text] = await Promise.all([
-    render(options.react),
-    render(options.react, { plainText: true }),
-  ]);
-
-  // Read after rendering, even on replayed jobs and explicit user IDs. A failed
-  // lookup must stop delivery before either SES transport receives an address.
-  const { allowed: recipients, byEmail: subjectByRecipient } =
-    await resolveRecipients(requested, options.userId).catch((cause) => {
-      throw new EmailRecipientLookupError(cause);
-    });
-  if (recipients.length === 0) return "skipped";
+  // SES applies account/configuration-set suppression. Acceptance of a message
+  // is a provider acknowledgement; delivery to the recipient is separate.
 
   const logEmail = () => {
     after(async () => {
       try {
+        const subjectByRecipient = await resolveUserIdsByEmail(recipients);
         await Promise.all(
           recipients.map((recipient) =>
             writeAuditLog({
@@ -216,15 +189,24 @@ async function deliverEmail(
     });
   };
 
+  const [html, text] = await Promise.all([
+    render(options.react),
+    render(options.react, { plainText: true }),
+  ]);
+
   // Auto-resolve userId from recipient when the caller didn't pass one, so
   // engagement events (SES Open / Click → PostHog) attribute to the real user
   // instead of a separate person keyed by the email address. Only meaningful
   // for single-recipient messages — SES tags are per-message, not per-recipient.
-  const resolvedUserId =
-    options.userId ??
-    (recipients.length === 1
-      ? subjectByRecipient.get(addressKey(recipients[0]))?.id
-      : undefined);
+  let resolvedUserId = options.userId;
+  if (!resolvedUserId && recipients.length === 1) {
+    try {
+      const subjects = await resolveUserIdsByEmail(recipients);
+      resolvedUserId = subjects.get(addressKey(recipients[0]))?.id;
+    } catch (err) {
+      console.error("[email] userId resolution failed", err);
+    }
+  }
 
   // The Configuration Set is attached as the default on the verified sending
   // identity (see SES console / put-email-identity-configuration-set-attributes),

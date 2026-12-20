@@ -77,12 +77,10 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
 
         const onboarded = getOnboardingProgress(u) === "completed";
 
-        let delivery: Awaited<ReturnType<typeof sendEmail>>;
         if (onboarded) {
-          delivery = await sendEmail({
+          await sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: u.email,
-            userId,
             subject:
               index === 0
                 ? "Complete your START Berlin membership application"
@@ -96,10 +94,9 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
             }),
           });
         } else {
-          delivery = await sendEmail({
+          await sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: u.email,
-            userId,
             subject:
               index === 0
                 ? "Your START Cockpit access is ready"
@@ -111,7 +108,6 @@ export const reconfirmationReminderWorkflow = inngest.createFunction(
           });
         }
 
-        if (delivery === "paused") return;
         track({
           distinctId: userId,
           event: "workflow_email_sent",

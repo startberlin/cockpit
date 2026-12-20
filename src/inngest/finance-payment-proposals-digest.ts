@@ -120,27 +120,20 @@ export const financePaymentProposalsDigest = inngest.createFunction(
 
     // One step per recipient so retries only re-send to the recipient that
     // failed, not to recipients who already received the digest.
-    let sent = 0;
     for (const r of recipients) {
-      const delivery = await step.run(
-        `send-digest-email-${r.userId}`,
-        async () => {
-          return sendEmail({
-            from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-            to: r.email,
-            userId: r.userId,
-            subject: `${proposals.length} membership payment proposal${proposals.length === 1 ? "" : "s"} awaiting review`,
-            react: PaymentProposalsDigestEmail({
-              firstName: r.firstName,
-              proposals,
-              receivingReason: r.receivingReason,
-            }),
-          });
-        },
-      );
-      if (delivery !== "paused") sent++;
+      await step.run(`send-digest-email-${r.userId}`, async () => {
+        await sendEmail({
+          from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+          to: r.email,
+          subject: `${proposals.length} membership payment proposal${proposals.length === 1 ? "" : "s"} awaiting review`,
+          react: PaymentProposalsDigestEmail({
+            firstName: r.firstName,
+            proposals,
+            receivingReason: r.receivingReason,
+          }),
+        });
+      });
     }
-    if (sent === 0) return { outcome: "no_recipients" };
 
     // Record the send only after the emails went out, so a failure before this
     // point doesn't suppress a retry, and so the weekly-refresh / duplicate
@@ -152,7 +145,7 @@ export const financePaymentProposalsDigest = inngest.createFunction(
     return {
       outcome: "sent",
       reason: decision.reason,
-      recipientCount: sent,
+      recipientCount: recipients.length,
       proposalCount: proposals.length,
     };
   },
