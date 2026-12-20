@@ -20,6 +20,7 @@ export type JobboardEmailClaim = EmailIdentity & {
 };
 export type JobboardEmailOutcome =
   | "accepted"
+  | "skipped"
   | "uncertain"
   | "rejected"
   | "disabled";

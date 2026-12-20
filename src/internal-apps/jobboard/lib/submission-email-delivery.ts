@@ -8,7 +8,9 @@ type Queue = Pick<
   ReturnType<typeof createJobboardEmailQueue>,
   "claimNext" | "finish" | "retry"
 >;
-type Send = (claim: JobboardEmailClaim) => Promise<"accepted" | "disabled">;
+type Send = (
+  claim: JobboardEmailClaim,
+) => Promise<"accepted" | "disabled" | "skipped">;
 const SUBMISSION_EMAIL_RETRY_SECONDS = 60;
 
 function providerFailure(error: unknown) {

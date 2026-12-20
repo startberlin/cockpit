@@ -91,6 +91,7 @@ export default async function GroupPage({
     const users = userRows.map((u) => ({
       id: u.id,
       status: u.status,
+      participationPausedAt: u.participationPausedAt,
       peopleStatus: getPeopleStatus(u.status, u.participationPausedAt),
       department: u.department,
       batchNumber: u.batchNumber,

@@ -16,12 +16,14 @@ import {
 } from "@/db/groups";
 import type { PublicUser } from "@/db/people";
 import { SYSTEM_USER_EMAIL } from "@/db/people";
+import { receivesMemberEmail } from "@/db/people-status";
 import { user } from "@/db/schema/auth";
 import { usersToGroups } from "@/db/schema/group";
 import { getCurrentUser } from "@/db/user";
 import { writeAuditLog } from "@/lib/audit-log";
 import {
   getMembersOfSystemGroup,
+  getSystemGroupRoster,
   isSystemGroupSlug,
 } from "@/lib/groups/system-groups";
 import { events, inngest } from "@/lib/inngest";
@@ -73,6 +75,7 @@ export async function exportGroupCsvAction(groupId: string): Promise<string> {
         columns: {
           id: true,
           status: true,
+          participationPausedAt: true,
           department: true,
           batchNumber: true,
         },
@@ -91,6 +94,7 @@ export async function exportGroupCsvAction(groupId: string): Promise<string> {
     const minimalUsers = userRows.map((u) => ({
       id: u.id,
       status: u.status,
+      participationPausedAt: u.participationPausedAt,
       department: u.department,
       batchNumber: u.batchNumber,
       grants: u.accessGrants.map((g) => g.grant),
@@ -113,7 +117,7 @@ export async function exportGroupCsvAction(groupId: string): Promise<string> {
         eventInviteEmail: user.eventInviteEmail,
       })
       .from(user)
-      .where(inArray(user.id, memberIds))
+      .where(and(inArray(user.id, memberIds), receivesMemberEmail))
       .orderBy(user.firstName, user.lastName);
 
     return buildCsv(members);
@@ -176,7 +180,7 @@ export async function exportGroupPhoneCsvAction(
       grants: u.accessGrants.map((g) => g.grant),
     }));
 
-    const memberIds = getMembersOfSystemGroup(
+    const memberIds = getSystemGroupRoster(
       groupId,
       minimalUsers,
       positions,
@@ -258,7 +262,7 @@ export async function exportMultipleGroupsPhoneCsvAction(
       grants: u.accessGrants.map((g) => g.grant),
     }));
     for (const id of systemIds) {
-      for (const m of getMembersOfSystemGroup(id, minimalUsers, positions)) {
+      for (const m of getSystemGroupRoster(id, minimalUsers, positions)) {
         memberIdSet.add(m.id);
       }
     }
@@ -539,6 +543,7 @@ export async function exportMultipleGroupsCsvAction(
         columns: {
           id: true,
           status: true,
+          participationPausedAt: true,
           department: true,
           batchNumber: true,
         },
@@ -556,6 +561,7 @@ export async function exportMultipleGroupsCsvAction(
     const minimalUsers = minimalUserRows.map((u) => ({
       id: u.id,
       status: u.status,
+      participationPausedAt: u.participationPausedAt,
       department: u.department,
       batchNumber: u.batchNumber,
       grants: u.accessGrants.map((g) => g.grant),
@@ -593,7 +599,7 @@ export async function exportMultipleGroupsCsvAction(
       eventInviteEmail: user.eventInviteEmail,
     })
     .from(user)
-    .where(inArray(user.id, Array.from(memberIdSet)))
+    .where(and(inArray(user.id, Array.from(memberIdSet)), receivesMemberEmail))
     .orderBy(user.firstName, user.lastName);
 
   return buildCsv(members);

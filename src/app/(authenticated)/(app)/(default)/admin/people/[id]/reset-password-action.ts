@@ -16,6 +16,7 @@ import { sendEmail } from "@/lib/email";
 import { createGoogleAuth } from "@/lib/google-auth";
 import { can } from "@/lib/permissions/server";
 import { buildSubjectMetadata, track } from "@/lib/posthog-server";
+import { isParticipationPaused } from "@/lib/user-status";
 
 const schema = z.object({
   userId: z.string().min(1),
@@ -36,6 +37,7 @@ export const resetPasswordAction = actionClient
         firstName: userTable.firstName,
         lastName: userTable.lastName,
         status: userTable.status,
+        participationPausedAt: userTable.participationPausedAt,
         department: userTable.department,
         batchNumber: userTable.batchNumber,
         legalMembershipState: userTable.legalMembershipState,
@@ -47,6 +49,17 @@ export const resetPasswordAction = actionClient
 
     if (!existingUser) {
       throw new Error("Not authorized");
+    }
+
+    if (
+      isParticipationPaused(
+        existingUser.status,
+        existingUser.participationPausedAt,
+      )
+    ) {
+      throw new Error(
+        "Resume participation before resetting the password. Cockpit cannot email a temporary password during a pause.",
+      );
     }
 
     if (!existingUser.personalEmail) {
@@ -101,6 +114,7 @@ export const resetPasswordAction = actionClient
     await sendEmail({
       from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
       to: [existingUser.personalEmail, existingUser.email],
+      userId: existingUser.id,
       subject: "Your START Berlin password has been reset",
       react: PasswordResetEmail({
         firstName: existingUser.firstName ?? "",

@@ -150,6 +150,7 @@ export const membershipTransitionWorkflow = inngest.createFunction(
           return sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: recipient.email,
+            userId: recipient.userId,
             subject: subjectLine,
             react: isAck
               ? MembershipTransitionAcknowledgementNeededEmail({
@@ -225,19 +226,25 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
         if (requestData.startEmail) {
           const startEmail = requestData.startEmail;
-          await step.run("send-expiry-notification", async () => {
-            await sendEmail({
-              from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-              to: startEmail,
-              subject: "Your transition request was not approved at this time",
-              react: MembershipTransitionRejectedEmail({
-                firstName: requestData.firstName,
-                transitionType: type,
-              }),
-            });
-          });
+          const delivery = await step.run(
+            "send-expiry-notification",
+            async () => {
+              return sendEmail({
+                from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+                to: startEmail,
+                userId,
+                subject:
+                  "Your transition request was not approved at this time",
+                react: MembershipTransitionRejectedEmail({
+                  firstName: requestData.firstName,
+                  transitionType: type,
+                }),
+              });
+            },
+          );
 
           await step.run("capture-analytics-expiry-email", async () => {
+            if (delivery === "paused") return;
             track({
               distinctId: userId,
               event: "workflow_email_sent",
@@ -277,19 +284,25 @@ export const membershipTransitionWorkflow = inngest.createFunction(
 
         if (requestData.startEmail) {
           const startEmail = requestData.startEmail;
-          await step.run("send-rejection-notification", async () => {
-            await sendEmail({
-              from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
-              to: startEmail,
-              subject: "Your transition request was not approved at this time",
-              react: MembershipTransitionRejectedEmail({
-                firstName: requestData.firstName,
-                transitionType: type,
-              }),
-            });
-          });
+          const delivery = await step.run(
+            "send-rejection-notification",
+            async () => {
+              return sendEmail({
+                from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
+                to: startEmail,
+                userId,
+                subject:
+                  "Your transition request was not approved at this time",
+                react: MembershipTransitionRejectedEmail({
+                  firstName: requestData.firstName,
+                  transitionType: type,
+                }),
+              });
+            },
+          );
 
           await step.run("capture-analytics-rejection-email", async () => {
+            if (delivery === "paused") return;
             track({
               distinctId: userId,
               event: "workflow_email_sent",
@@ -323,22 +336,6 @@ export const membershipTransitionWorkflow = inngest.createFunction(
       // requests fall through to the alumni execution below (shared with the
       // supporting-alumni-departure acknowledgement path).
       if (type === "supporting_alumni_request") {
-        // Read user state before the transition for replay-safe before/after diff.
-        const userBeforeTransition = await step.run(
-          "read-user-state-before-transition",
-          async () => {
-            const u = await db.query.user.findFirst({
-              where: (u, { eq: eqFn }) => eqFn(u.id, userId),
-              columns: { status: true, department: true, batchNumber: true },
-            });
-            return {
-              status: u?.status ?? null,
-              department: u?.department ?? null,
-              batchNumber: u?.batchNumber ?? null,
-            };
-          },
-        );
-
         // Supporting alumni: status change only, Google + mandate unchanged.
         await step.run("execute-supporting-alumni-transition", async () => {
           await db.transaction(async (tx) => {
@@ -395,17 +392,11 @@ export const membershipTransitionWorkflow = inngest.createFunction(
           data: { id: userId },
         });
 
+        // This transition also ends any pause. A status diff would miss groups
+        // shared by both statuses that were removed for the duration of a pause.
         await step.sendEvent("sync-system-groups-after-supporting-alumni", {
-          name: events.userSystemGroupsSync.name,
-          data: {
-            userId,
-            before: userBeforeTransition,
-            after: {
-              status: "supporting_alumni",
-              department: null,
-              batchNumber: userBeforeTransition.batchNumber,
-            },
-          },
+          name: events.positionsSystemGroupsSync.name,
+          data: { userId, includeManual: true },
         });
 
         await step.run("write-audit-log-supporting-alumni", async () => {
@@ -605,6 +596,7 @@ export const membershipTransitionWorkflow = inngest.createFunction(
           sendEmail({
             from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
             to: recipient.email,
+            userId: recipient.userId,
             subject: hadLegalMembership
               ? `FYI: ${subjectName}'s START Berlin membership has ended`
               : `FYI: ${subjectName} has moved to alumni`,

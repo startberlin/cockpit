@@ -72,7 +72,7 @@ it("keeps the standard Cockpit footer on existing mail templates", async () => {
   const html = await render(
     <ParticipationChangeEmail
       recipientName="Example"
-      paused
+      paused={false}
       effectiveDate="18 November 2026"
       cockpitUrl="https://cockpit.example.test/membership"
     />,

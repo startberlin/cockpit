@@ -64,6 +64,7 @@ export const changePersonalEmailAction = actionClient
       await sendEmail({
         from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
         to: oldRecipients,
+        userId: existingUser.id,
         subject: "Your personal email address has been changed",
         react: PersonalEmailChangedEmail({
           firstName: existingUser.firstName,
@@ -81,6 +82,7 @@ export const changePersonalEmailAction = actionClient
     await sendEmail({
       from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
       to: newRecipients,
+      userId: existingUser.id,
       subject: "Your personal email address has been updated",
       react: PersonalEmailChangedEmail({
         firstName: existingUser.firstName,

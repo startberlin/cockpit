@@ -90,7 +90,7 @@ export async function deliverInvitationMessage(
     send: (
       profile: WelcomeProfile,
       password: string | null,
-    ) => Promise<"accepted" | "disabled">;
+    ) => Promise<"accepted" | "disabled" | "skipped">;
   },
 ) {
   const expected = kind === "signin" ? "ready" : "signin_sent";

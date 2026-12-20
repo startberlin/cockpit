@@ -29,7 +29,9 @@ export const participationChangeNotifications = inngest.createFunction(
     const { auditId } = event.data;
     const recipients = await step.run("load-recipients", async () => {
       const change = await getCurrentParticipationChange(auditId);
-      return change ? getParticipationRecipients(change.member) : [];
+      return change
+        ? getParticipationRecipients(change.member, change.paused)
+        : [];
     });
 
     const outcomes = await Promise.all(
@@ -53,13 +55,14 @@ export const participationChangeNotifications = inngest.createFunction(
             if (env.DISABLE_EMAIL) return "email_disabled";
 
             const isMember = recipient.role === "member";
+            if (isMember && change.paused) return "paused";
             const subjectName = isMember ? "Your" : `${change.member.name}'s`;
             const state = change.paused ? "paused" : "resumed";
             const prefix =
               process.env.VERCEL_ENV === "preview" ? "[Staging] " : "";
 
             try {
-              await sendEmail({
+              const result = await sendEmail({
                 from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
                 to: recipient.email,
                 subject: `${prefix}${subjectName} START Berlin participation is ${state}`,
@@ -73,7 +76,7 @@ export const participationChangeNotifications = inngest.createFunction(
                 emailType: `participation_${state}_${recipient.role}`,
                 userId: recipient.id,
               });
-              return "accepted";
+              return result === "paused" ? "paused" : "accepted";
             } catch (error) {
               const code =
                 error instanceof SESv2ServiceException

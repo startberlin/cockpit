@@ -6,6 +6,7 @@ import db from "@/db";
 import { changeParticipationPause } from "@/db/participation";
 import { actionClient } from "@/lib/action-client";
 import { writeAuditLog } from "@/lib/audit-log";
+import { removePausedMemberFromGroups } from "@/lib/google-workspace/pause";
 import { events, inngest } from "@/lib/inngest";
 import { can } from "@/lib/permissions/server";
 
@@ -38,20 +39,36 @@ export const changeParticipationAction = actionClient
     revalidatePath("/people");
     revalidatePath("/org-chart");
     revalidatePath("/membership");
+    revalidatePath("/admin/groups");
+    revalidatePath("/groups");
     revalidatePath("/admin/groups/[id]", "page");
     revalidatePath("/groups/[id]", "page");
+
+    let groupSyncPending = false;
+    if (result.paused) {
+      try {
+        await removePausedMemberFromGroups(result.member.id, result.changedAt);
+      } catch (error) {
+        groupSyncPending = true;
+        console.error(
+          "Immediate Google group removal failed",
+          result.auditId,
+          error,
+        );
+      }
+    }
 
     let notificationQueued = false;
     try {
       await inngest.send({
         id: result.auditId,
         name: events.participationChanged.name,
-        data: { auditId: result.auditId },
+        data: { auditId: result.auditId, userId: result.member.id },
       });
       notificationQueued = true;
     } catch (error) {
       console.error(
-        "Could not queue participation email",
+        "Could not queue participation group sync and notifications",
         result.auditId,
         error,
       );
@@ -61,19 +78,18 @@ export const changeParticipationAction = actionClient
           eventType: "email.participation_queue_failed",
           subject: result.member,
           metadata: { changeId: result.auditId },
-          description: "Could not queue participation emails",
+          description:
+            "Could not queue participation group sync and notifications",
         });
       } catch (auditError) {
-        console.error(
-          "Could not log participation email queue failure",
-          auditError,
-        );
+        console.error("Could not log participation queue failure", auditError);
       }
     }
 
     return {
       outcome: "saved",
       paused: result.paused,
+      groupSyncPending,
       notificationQueued,
     } as const;
   });

@@ -17,12 +17,35 @@ it("uses the selected SES delivery policy", async (t) => {
     _load(request: string, parent: NodeModule, isMain: boolean): unknown;
   };
   const originalLoad = modules._load;
+  const member = {
+    id: "paused",
+    name: "Paused Member",
+    status: "member",
+    participationPausedAt: new Date() as Date | null,
+    email: "member@example.invalid",
+    personalEmail: "private@example.invalid",
+    eventInviteEmail: "event@example.invalid",
+  };
+  let lookupFails = false;
+  const logged: string[] = [];
   const stubs: Record<string, unknown> = {
     "server-only": {},
     "@/env": { env },
-    "@/db": {},
-    "@/lib/audit-log": {},
-    "next/server": { after: () => {} },
+    "@/db": {
+      query: {
+        user: {
+          findMany: async () => {
+            if (lookupFails) throw new Error("Status unavailable");
+            return [member];
+          },
+        },
+      },
+    },
+    "@/lib/audit-log": {
+      writeAuditLog: ({ metadata }: { metadata: { to: string } }) =>
+        logged.push(metadata.to),
+    },
+    "next/server": { after: (fn: () => Promise<void>) => fn() },
   };
   const blockNetwork = () => assert.fail("Unexpected network request");
   t.mock.method(globalThis, "fetch", blockNetwork);
@@ -51,12 +74,13 @@ it("uses the selected SES delivery policy", async (t) => {
     userId: "test-recipient",
   };
   const attempts: number[] = [];
+  const commands: SendEmailCommand[] = [];
   const send = t.mock.method(
     SESv2Client.prototype,
     "send",
     async function (this: SESv2Client, command: SendEmailCommand) {
       assert.ok(command instanceof SendEmailCommand);
-      assert.deepEqual(command.input.Destination?.ToAddresses, [email.to]);
+      commands.push(command);
       attempts.push(await this.config.maxAttempts());
       return { MessageId: "test-message-id" };
     },
@@ -69,6 +93,86 @@ it("uses the selected SES delivery policy", async (t) => {
       assert.deepEqual(attempts, [1]);
       assert.equal(await api.sendEmail(email), undefined);
       assert.equal(send.mock.callCount(), 2);
+      assert.deepEqual(
+        commands.map((c) => c.input.Destination?.ToAddresses),
+        [[email.to], [email.to]],
+      );
+    },
+  );
+
+  await t.test(
+    "suppresses paused addresses and stale jobs for a known user",
+    async () => {
+      send.mock.resetCalls();
+      logged.length = 0;
+      for (const to of [
+        member.email.toUpperCase(),
+        member.personalEmail,
+        member.eventInviteEmail,
+      ]) {
+        assert.equal(
+          await api.sendEmail({ ...email, to, userId: undefined }),
+          "paused",
+        );
+      }
+      assert.equal(
+        await api.sendEmailOnce({ ...email, userId: member.id }),
+        "skipped",
+      );
+      assert.equal(send.mock.callCount(), 0);
+      assert.deepEqual(logged, []);
+    },
+  );
+
+  await t.test(
+    "only eligible recipients reach SES and the audit log, even with attachments",
+    async () => {
+      const mixed = {
+        ...email,
+        userId: undefined,
+        to: [member.email, email.to, member.personalEmail],
+      };
+      await api.sendEmail(mixed);
+      assert.deepEqual(commands.at(-1)?.input.Destination?.ToAddresses, [
+        email.to,
+      ]);
+      await api.sendEmailOnce({
+        ...mixed,
+        attachments: [
+          {
+            filename: "example.txt",
+            content: Buffer.from("example"),
+            contentType: "text/plain",
+          },
+        ],
+      });
+      const raw = Buffer.from(
+        commands.at(-1)?.input.Content?.Raw?.Data ?? [],
+      ).toString();
+      assert.match(raw, /To: recipient@example.invalid/);
+      assert.doesNotMatch(raw, /member@|private@/);
+      assert.deepEqual(logged, [email.to, email.to]);
+    },
+  );
+
+  await t.test(
+    "fails closed if status cannot be checked and resumes without a cache",
+    async () => {
+      send.mock.resetCalls();
+      lookupFails = true;
+      await assert.rejects(api.sendEmail(email), /Status unavailable/);
+      assert.equal(send.mock.callCount(), 0);
+      lookupFails = false;
+      member.participationPausedAt = null;
+      assert.equal(
+        await api.sendEmailOnce({
+          ...email,
+          userId: member.id,
+          to: member.personalEmail,
+        }),
+        "accepted",
+      );
+      assert.equal(send.mock.callCount(), 1);
     },
   );
 
