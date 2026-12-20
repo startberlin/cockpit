@@ -13,9 +13,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { getLiveLegalMembership } from "@/db/membership";
 import { getParticipationControls } from "@/db/participation";
 import { getUserDetails } from "@/db/people";
+import { getCurrentSession } from "@/db/user";
 import { getMembershipProposalBlockReason } from "@/lib/membership-proposal";
 import { createMetadata } from "@/lib/metadata";
 import { can } from "@/lib/permissions/server";
+import { SYSTEM_USER_EMAIL } from "@/lib/user-status";
 import { BackButton } from "./back-button";
 import { ContactCard } from "./contact-card";
 import { GroupsCard } from "./groups-card";
@@ -58,6 +60,7 @@ export default async function UserDetailPage({ params }: PageProps) {
     canViewDetails,
     canViewPayment,
     canImpersonate,
+    current,
     canManageAuthority,
     canRemoveMemberBase,
     canManageParticipation,
@@ -68,6 +71,7 @@ export default async function UserDetailPage({ params }: PageProps) {
     can("user.view_details", { department: user.department }),
     can("user.payment.view", { department: user.department }),
     can("users.impersonate"),
+    getCurrentSession(),
     can("users.manage_authority"),
     can("membership.cancel_member"),
     can("user.participation.manage", { department: user.department }),
@@ -126,7 +130,16 @@ export default async function UserDetailPage({ params }: PageProps) {
           </div>
         }
       >
-        <MemberHeader userId={id} canImpersonate={canImpersonate} />
+        <MemberHeader
+          userId={id}
+          canImpersonate={
+            canImpersonate &&
+            !!current &&
+            !current.session.impersonatedBy &&
+            current.user.id !== id &&
+            user.email !== SYSTEM_USER_EMAIL
+          }
+        />
       </Suspense>
 
       <Suspense
