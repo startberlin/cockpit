@@ -4,6 +4,7 @@ import { Socket } from "node:net";
 import { it } from "node:test";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { createElement } from "react";
+import { EmailRecipientLookupError } from "./email-recipient-error";
 
 it("uses the selected SES delivery policy", async (t) => {
   const env = {
@@ -160,7 +161,8 @@ it("uses the selected SES delivery policy", async (t) => {
     async () => {
       send.mock.resetCalls();
       lookupFails = true;
-      await assert.rejects(api.sendEmail(email), /Status unavailable/);
+      await assert.rejects(api.sendEmail(email), EmailRecipientLookupError);
+      await assert.rejects(api.sendEmailOnce(email), EmailRecipientLookupError);
       assert.equal(send.mock.callCount(), 0);
       lookupFails = false;
       member.participationPausedAt = null;

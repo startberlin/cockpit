@@ -8,6 +8,7 @@ import { render } from "react-email";
 import db from "@/db";
 import { env } from "@/env";
 import { writeAuditLog } from "@/lib/audit-log";
+import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
 import { isParticipationPaused } from "@/lib/user-status";
 
 const sesConfig = {
@@ -190,7 +191,9 @@ async function deliverEmail(
   // Read after rendering, even on replayed jobs and explicit user IDs. A failed
   // lookup must stop delivery before either SES transport receives an address.
   const { allowed: recipients, byEmail: subjectByRecipient } =
-    await resolveRecipients(requested, options.userId);
+    await resolveRecipients(requested, options.userId).catch((cause) => {
+      throw new EmailRecipientLookupError(cause);
+    });
   if (recipients.length === 0) return "skipped";
 
   const logEmail = () => {

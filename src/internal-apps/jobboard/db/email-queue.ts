@@ -6,6 +6,7 @@ import { user } from "@/db/schema/auth";
 import { userOrganizationPosition } from "@/db/schema/authority";
 import { isActiveAuthorityStatus } from "@/lib/authority/model";
 import { isJobboardNotificationPosition } from "@/lib/permissions/evaluate";
+import { isParticipationPaused } from "@/lib/user-status";
 import {
   jobboardSubmissionNotification as notification,
   jobboardSubmission as submission,
@@ -56,6 +57,7 @@ export function createJobboardEmailQueue<
           email: user.email,
           emailVerified: user.emailVerified,
           userStatus: user.status,
+          participationPausedAt: user.participationPausedAt,
           companyName: sql<string>`${submission.payload}->'company'->>'name'`,
           jobTitle: sql<string>`${submission.payload}->'job'->>'title'`,
         })
@@ -104,6 +106,7 @@ export function createJobboardEmailQueue<
         !row.emailVerified ||
         !email.success ||
         !isActiveAuthorityStatus(row.userStatus) ||
+        isParticipationPaused(row.userStatus, row.participationPausedAt) ||
         !positions.some(isJobboardNotificationPosition)
       ) {
         await tx
@@ -148,7 +151,7 @@ export function createJobboardEmailQueue<
     return result.rowCount === 1;
   }
 
-  // Only a definitive provider throttle may put an attempted message back in the queue.
+  // Retry only before dispatch or after an explicit provider throttle.
   async function retry(
     claim: JobboardEmailClaim,
     delaySeconds: number,

@@ -1,4 +1,5 @@
 import { SESv2ServiceException } from "@aws-sdk/client-sesv2";
+import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
 import type {
   createJobboardEmailQueue,
   JobboardEmailClaim,
@@ -14,6 +15,7 @@ type Send = (
 const SUBMISSION_EMAIL_RETRY_SECONDS = 60;
 
 function providerFailure(error: unknown) {
+  if (error instanceof EmailRecipientLookupError) return "lookupFailed";
   const status =
     error instanceof SESv2ServiceException
       ? error.$metadata.httpStatusCode
@@ -33,6 +35,7 @@ export async function drainSubmissionEmailQueue(queue: Queue, send: Send) {
     skipped: 0,
     uncertain: 0,
     throttled: 0,
+    lookupFailed: 0,
     exhausted: 0,
     stale: 0,
   };
@@ -56,9 +59,9 @@ export async function drainSubmissionEmailQueue(queue: Queue, send: Send) {
     } catch (error) {
       outcome = providerFailure(error);
     }
-    if (outcome === "throttled") {
+    if (outcome === "throttled" || outcome === "lookupFailed") {
       const state = await queue.retry(claim, SUBMISSION_EMAIL_RETRY_SECONDS);
-      totals[state === "pending" ? "throttled" : state]++;
+      totals[state === "pending" ? outcome : state]++;
       break;
     }
     const recorded = await queue.finish(claim, outcome);
@@ -75,7 +78,7 @@ export async function nextSubmissionEmailWakeAt(
   const dueAt = await queue.nextActionAt();
   if (dueAt === null) return null;
   let earliest = Math.max(dueAt, now);
-  if (totals.throttled || totals.exhausted) {
+  if (totals.throttled || totals.lookupFailed || totals.exhausted) {
     earliest = Math.max(earliest, now + SUBMISSION_EMAIL_RETRY_SECONDS * 1000);
   } else if (
     dueAt <= now &&

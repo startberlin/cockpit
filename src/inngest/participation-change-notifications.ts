@@ -12,6 +12,7 @@ import { ParticipationChangeEmail } from "@/emails/admin/participation-change";
 import { env } from "@/env";
 import { writeAuditLog } from "@/lib/audit-log";
 import { sendEmail } from "@/lib/email";
+import { EmailRecipientLookupError } from "@/lib/email-recipient-error";
 import { events, inngest } from "@/lib/inngest";
 import { formatParticipationDate } from "@/lib/user-status";
 
@@ -78,6 +79,7 @@ export const participationChangeNotifications = inngest.createFunction(
               });
               return result === "paused" ? "paused" : "accepted";
             } catch (error) {
+              if (error instanceof EmailRecipientLookupError) throw error;
               const code =
                 error instanceof SESv2ServiceException
                   ? error.$metadata.httpStatusCode
