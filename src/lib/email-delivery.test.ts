@@ -4,7 +4,6 @@ import { Socket } from "node:net";
 import { it } from "node:test";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { createElement } from "react";
-import { EmailRecipientLookupError } from "./email-recipient-error";
 
 it("uses the selected SES delivery policy", async (t) => {
   const env = {
@@ -22,23 +21,20 @@ it("uses the selected SES delivery policy", async (t) => {
     id: "paused",
     name: "Paused Member",
     status: "member",
-    participationPausedAt: new Date() as Date | null,
+    participationPausedAt: new Date(),
     email: "member@example.invalid",
     personalEmail: "private@example.invalid",
     eventInviteEmail: "event@example.invalid",
   };
-  let lookupFails = false;
   const logged: string[] = [];
+  const audits: Promise<void>[] = [];
   const stubs: Record<string, unknown> = {
     "server-only": {},
     "@/env": { env },
     "@/db": {
       query: {
         user: {
-          findMany: async () => {
-            if (lookupFails) throw new Error("Status unavailable");
-            return [member];
-          },
+          findMany: async () => [member],
         },
       },
     },
@@ -46,7 +42,7 @@ it("uses the selected SES delivery policy", async (t) => {
       writeAuditLog: ({ metadata }: { metadata: { to: string } }) =>
         logged.push(metadata.to),
     },
-    "next/server": { after: (fn: () => Promise<void>) => fn() },
+    "next/server": { after: (fn: () => Promise<void>) => audits.push(fn()) },
   };
   const blockNetwork = () => assert.fail("Unexpected network request");
   t.mock.method(globalThis, "fetch", blockNetwork);
@@ -102,41 +98,48 @@ it("uses the selected SES delivery policy", async (t) => {
   );
 
   await t.test(
-    "suppresses paused addresses and stale jobs for a known user",
+    "delivers direct messages to paused members with and without a recipient ID",
     async () => {
       send.mock.resetCalls();
+      await Promise.all(audits);
       logged.length = 0;
-      for (const to of [
+      const addresses = [
         member.email.toUpperCase(),
         member.personalEmail,
         member.eventInviteEmail,
-      ]) {
-        assert.equal(
-          await api.sendEmail({ ...email, to, userId: undefined }),
-          "paused",
-        );
+      ];
+      for (const to of addresses) {
+        await api.sendEmail({ ...email, to, userId: undefined });
+        assert.deepEqual(commands.at(-1)?.input.Destination?.ToAddresses, [to]);
       }
       assert.equal(
-        await api.sendEmailOnce({ ...email, userId: member.id }),
-        "skipped",
+        await api.sendEmailOnce({
+          ...email,
+          to: member.email,
+          userId: member.id,
+        }),
+        "accepted",
       );
-      assert.equal(send.mock.callCount(), 0);
-      assert.deepEqual(logged, []);
+      assert.equal(send.mock.callCount(), 4);
+      await Promise.all(audits);
+      assert.deepEqual(logged, [...addresses, member.email]);
     },
   );
 
   await t.test(
-    "only eligible recipients reach SES and the audit log, even with attachments",
+    "preserves all direct recipients on messages with and without attachments",
     async () => {
+      logged.length = 0;
       const mixed = {
         ...email,
         userId: undefined,
         to: [member.email, email.to, member.personalEmail],
       };
       await api.sendEmail(mixed);
-      assert.deepEqual(commands.at(-1)?.input.Destination?.ToAddresses, [
-        email.to,
-      ]);
+      assert.deepEqual(
+        commands.at(-1)?.input.Destination?.ToAddresses,
+        mixed.to,
+      );
       await api.sendEmailOnce({
         ...mixed,
         attachments: [
@@ -150,31 +153,9 @@ it("uses the selected SES delivery policy", async (t) => {
       const raw = Buffer.from(
         commands.at(-1)?.input.Content?.Raw?.Data ?? [],
       ).toString();
-      assert.match(raw, /To: recipient@example.invalid/);
-      assert.doesNotMatch(raw, /member@|private@/);
-      assert.deepEqual(logged, [email.to, email.to]);
-    },
-  );
-
-  await t.test(
-    "fails closed if status cannot be checked and resumes without a cache",
-    async () => {
-      send.mock.resetCalls();
-      lookupFails = true;
-      await assert.rejects(api.sendEmail(email), EmailRecipientLookupError);
-      await assert.rejects(api.sendEmailOnce(email), EmailRecipientLookupError);
-      assert.equal(send.mock.callCount(), 0);
-      lookupFails = false;
-      member.participationPausedAt = null;
-      assert.equal(
-        await api.sendEmailOnce({
-          ...email,
-          userId: member.id,
-          to: member.personalEmail,
-        }),
-        "accepted",
-      );
-      assert.equal(send.mock.callCount(), 1);
+      for (const address of mixed.to) assert.ok(raw.includes(address));
+      await Promise.all(audits);
+      assert.deepEqual(logged, [...mixed.to, ...mixed.to]);
     },
   );
 

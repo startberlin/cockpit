@@ -10,7 +10,20 @@ const props = {
   cockpitUrl: "https://cockpit.example.com/membership",
 };
 
-it("confirms that email resumes when a member returns", async () => {
+it("explains that group delivery stops while Cockpit payment reminders continue", async () => {
+  const { ParticipationChangeEmail } = await import("./participation-change");
+  const text = await render(<ParticipationChangeEmail {...props} paused />, {
+    plainText: true,
+  });
+  assert.match(text, /messages from Google Groups managed by Cockpit/i);
+  assert.match(text, /membership dues continue/i);
+  assert.match(
+    text,
+    /still receive direct Cockpit emails, including payment reminders/i,
+  );
+});
+
+it("confirms group restoration when a member returns", async () => {
   const { ParticipationChangeEmail } = await import("./participation-change");
   const text = await render(
     <ParticipationChangeEmail {...props} paused={false} />,
@@ -19,8 +32,8 @@ it("confirms that email resumes when a member returns", async () => {
     },
   );
   assert.match(text, /Your participation at START Berlin is resumed/i);
-  assert.match(text, /receive Cockpit emails again/i);
-  assert.match(text, /Google Groups/i);
+  assert.match(text, /add you back to the Google Groups/i);
+  assert.doesNotMatch(text, /receive Cockpit emails again/i);
   assert.match(text, /17 Nov 2026/);
 });
 

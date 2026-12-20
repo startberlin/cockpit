@@ -412,9 +412,12 @@ describe("jobboard PostgreSQL integration", { skip: !connectionString }, () => {
       .update(user)
       .set({ participationPausedAt: time })
       .where(eq(user.id, userId));
-    assert.equal(await queue.claimNext(), "skipped");
-    assert.equal((await state(paused)).emailStatus, "skipped");
-    assert.equal((await state(paused)).emailAttempts, 0);
+    const pausedClaim = await queue.claimNext();
+    assert.ok(pausedClaim && typeof pausedClaim === "object");
+    assert.equal(pausedClaim.submissionId, paused);
+    assert.equal(pausedClaim.email, email);
+    assert.ok(await queue.finish(pausedClaim, "accepted"));
+    assert.equal((await state(paused)).emailStatus, "accepted");
     await db
       .update(user)
       .set({ participationPausedAt: null })

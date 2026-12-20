@@ -46,10 +46,9 @@ export const quickMandateSetupReminderWorkflow = inngest.createFunction(
       });
       if (!u?.email || u.gocardlessMandateId) return;
 
-      const delivery = await sendEmail({
+      await sendEmail({
         from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
         to: u.email,
-        userId,
         subject: "Set up your yearly membership payment",
         react: MandateSetupAbandonmentReminderEmail({
           firstName: u.firstName ?? "",
@@ -57,7 +56,6 @@ export const quickMandateSetupReminderWorkflow = inngest.createFunction(
         }),
       });
 
-      if (delivery === "paused") return;
       track({
         distinctId: userId,
         event: "workflow_email_sent",

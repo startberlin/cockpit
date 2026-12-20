@@ -56,10 +56,9 @@ export const applicationResumeReminderWorkflow = inngest.createFunction(
       });
       if (!draft || draft.status !== "draft") return;
 
-      const delivery = await sendEmail({
+      await sendEmail({
         from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
         to: u.email,
-        userId,
         subject: "Finish confirming your membership",
         react: ApplicationResumeReminderEmail({
           firstName: u.firstName ?? "",
@@ -68,7 +67,6 @@ export const applicationResumeReminderWorkflow = inngest.createFunction(
         }),
       });
 
-      if (delivery === "paused") return;
       track({
         distinctId: userId,
         event: "workflow_email_sent",

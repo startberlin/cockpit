@@ -150,8 +150,7 @@ export async function MembershipCard({
           participation={participationControls}
           canChangeDepartment={canChangeDepartment}
           canChangePersonalEmail={canChangePersonalEmail}
-          canResetPassword={canResetPassword && peopleStatus !== "paused"}
-          paused={peopleStatus === "paused"}
+          canResetPassword={canResetPassword}
           currentDepartment={currentDepartment}
           personalEmail={personalEmail}
         />

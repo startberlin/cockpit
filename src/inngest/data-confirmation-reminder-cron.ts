@@ -2,7 +2,6 @@ import "server-only";
 
 import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import db from "@/db";
-import { receivesMemberEmail } from "@/db/people-status";
 import { user } from "@/db/schema/auth";
 import DataConfirmationReminderEmail from "@/emails/membership/data-confirmation-reminder";
 import { env } from "@/env";
@@ -38,7 +37,6 @@ export const dataConfirmationReminderCron = inngest.createFunction(
         .where(
           and(
             inArray(user.status, ["member", "supporting_alumni"]),
-            receivesMemberEmail,
             inArray(user.legalMembershipState, ["active_member"]),
             or(
               isNull(user.dataLastConfirmedAt),
@@ -59,11 +57,10 @@ export const dataConfirmationReminderCron = inngest.createFunction(
     for (const member of dueUsers) {
       if (!member.email) continue;
 
-      const delivery = await step.run(`send-email-${member.id}`, () =>
+      await step.run(`send-email-${member.id}`, () =>
         sendEmail({
           from: "START Berlin <no-reply@notification.cockpit.start-berlin.com>",
           to: member.email as string,
-          userId: member.id,
           subject: "Please confirm your START Berlin member data",
           react: DataConfirmationReminderEmail({
             firstName: member.firstName ?? "",
@@ -72,7 +69,6 @@ export const dataConfirmationReminderCron = inngest.createFunction(
         }),
       );
 
-      if (delivery === "paused") continue;
       await step.run(`send-reminder-${member.id}`, async () => {
         await db
           .update(user)

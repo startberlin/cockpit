@@ -39,7 +39,7 @@ export const onboardNewUserWorkflow = inngest.createFunction(
     // A replay must never upsert over a later owner of the same address.
     const loadTarget = async () => {
       const row = await db.query.user.findFirst({
-        columns: { id: true, status: true, participationPausedAt: true },
+        columns: { id: true },
         where: and(
           eq(userTable.email, companyEmail),
           eq(userTable.personalEmail, personalEmail),
@@ -91,16 +91,12 @@ export const onboardNewUserWorkflow = inngest.createFunction(
     await step.sleep("wait-for-google-account-ready", "5m");
 
     await step.run("send-signin-instructions-email", async () => {
-      const target = await loadTarget();
-      if (target.status === "member" && target.participationPausedAt) return;
+      await loadTarget();
       // Runs started before immutable IDs were checkpointed have only the email.
       const password = await setWelcomePassword(
         googleUser.workspaceId ?? googleUser.companyEmail,
       );
-      await sendEmail({
-        ...signInMessage(profile, password),
-        userId: target.id,
-      });
+      await sendEmail(signInMessage(profile, password));
     });
 
     const dbUser = await step.run("insert-db-user", loadTarget);
@@ -136,12 +132,11 @@ export const onboardNewUserWorkflow = inngest.createFunction(
       });
     });
 
-    const delivery = await step.run("send-cockpit-access-email", async () => {
-      return sendEmail({ ...cockpitAccessMessage(profile), userId: dbUser.id });
+    await step.run("send-cockpit-access-email", async () => {
+      await sendEmail(cockpitAccessMessage(profile));
     });
 
     await step.run("capture-analytics-welcome-email", async () => {
-      if (delivery === "paused") return;
       track({
         distinctId: dbUser.id,
         event: "workflow_email_sent",

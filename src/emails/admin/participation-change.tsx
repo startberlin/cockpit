@@ -45,10 +45,11 @@ export function ParticipationChangeEmail({
           ? `${memberName}'s participation in your department was ${state} on ${effectiveDate}.`
           : `Your participation at START Berlin was ${state} on ${effectiveDate}.`}
       </Text>
-      {!memberName && !paused && (
+      {!memberName && (
         <Text className="mt-0 mb-[16px] text-[15px] text-[#78716C] leading-[1.65]">
-          You'll receive Cockpit emails again. Your Google Groups will reflect
-          your current roles and group assignments.
+          {paused
+            ? "During your pause, you won't receive messages from Google Groups managed by Cockpit. Your membership dues continue. You'll still receive direct Cockpit emails, including payment reminders."
+            : "Cockpit will add you back to the Google Groups for your current roles and group assignments."}
         </Text>
       )}
       <EmailCta

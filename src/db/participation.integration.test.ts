@@ -13,7 +13,7 @@ import { newId } from "@/lib/id";
 const connectionString = process.env.PARTICIPATION_TEST_DATABASE_URL;
 
 // Run against a migrated localhost QA database with --conditions=react-server.
-it("guards participation and audit writes against department changes", {
+it("preserves direct notifications and removes paused members only from group distribution", {
   skip: !connectionString,
 }, async (t) => {
   assert.ok(connectionString);
@@ -210,11 +210,22 @@ it("guards participation and audit writes against department changes", {
   );
   const change = await getCurrentParticipationChange(pause.auditId);
   assert.ok(change);
+  const recipients = await getParticipationRecipients(change.member);
   assert.deepEqual(
-    (await getParticipationRecipients(change.member, change.paused)).map(
-      (r) => r.id,
+    recipients.map((r) => r.id).sort(),
+    [userId, leadId, pausedLeadId].sort(),
+  );
+  assert.equal(
+    recipients.find((r) => r.id === userId)?.email,
+    `private-${email}`,
+  );
+  assert.equal(
+    await currentSystemGroupMembership(
+      pausedLeadId,
+      `${pausedLeadId}@example.invalid`,
+      "growth",
     ),
-    [leadId],
+    false,
   );
   const resume = await changeParticipationPause({
     userId,
@@ -228,10 +239,8 @@ it("guards participation and audit writes against department changes", {
   const resumed = await getCurrentParticipationChange(resume.auditId);
   assert.ok(resumed);
   assert.deepEqual(
-    (await getParticipationRecipients(resumed.member, resumed.paused)).map(
-      (r) => r.id,
-    ),
-    [userId, leadId],
+    (await getParticipationRecipients(resumed.member)).map((r) => r.id).sort(),
+    [userId, leadId, pausedLeadId].sort(),
   );
   assert.equal(await currentManualGroupMembership(null, email, groupId), true);
   assert.equal(
